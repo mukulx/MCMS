@@ -12,7 +12,7 @@
 set -e
 
 # Version
-MCMS_VERSION="2.0.1"
+MCMS_VERSION="2.0.2"
 MCMS_REPO="https://github.com/mukulx/MCMS"
 MCMS_RAW="https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh"
 
@@ -153,6 +153,10 @@ cached_latest_version() {
 
 show_changelog() {
     section "What's new in MCMS"
+    echo -e "  ${GREEN}${BOLD}v2.0.2${NC}"
+    echo -e "   • Fixed 'Hash check failed for mojang_*.jar' on first start"
+    echo -e "   • Downloads resume and retry on flaky mobile data"
+    echo ""
     echo -e "  ${GREEN}${BOLD}v2.0.1${NC}"
     echo -e "   • Fixed playit failing in Termux with 'Failed to bind to socket'"
     echo ""
@@ -240,21 +244,71 @@ api_get() {
     curl -fsSL --connect-timeout 15 -A "$USER_AGENT" "$1"
 }
 
-# download <url> <dest> [sha256]
+# file_hash_ok <file> <sha1 or sha256>
+file_hash_ok() {
+    local f=$1 want=$2 got
+    [ -f "$f" ] || return 1
+    case ${#want} in
+        40) got=$(sha1sum "$f" 2>/dev/null | cut -d' ' -f1) ;;
+        64) got=$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1) ;;
+        *)  return 0 ;;
+    esac
+    [ "$got" = "$want" ]
+}
+
+# download <url> <dest> [sha1|sha256]
+# Resumes and retries, so flaky mobile data doesn't leave a broken file
 download_file() {
-    local url=$1 dest=$2 sha=$3
-    curl -fL --connect-timeout 15 --retry 3 -A "$USER_AGENT" --progress-bar -o "$dest.part" "$url" || {
+    local url=$1 dest=$2 sha=$3 attempt
+    rm -f "$dest.part"
+    for attempt in 1 2 3 4 5; do
+        curl -fL -C - --connect-timeout 15 --speed-limit 1024 --speed-time 30 \
+            -A "$USER_AGENT" --progress-bar -o "$dest.part" "$url" && break
+        [ $attempt -eq 5 ] && { rm -f "$dest.part"; return 1; }
+        log_warn "Download interrupted, retrying ($attempt/5)..."
+        sleep 2
+    done
+    if [ -n "$sha" ] && ! file_hash_ok "$dest.part" "$sha"; then
+        log_error "Checksum mismatch for $(basename "$dest") (corrupted download)"
         rm -f "$dest.part"; return 1
-    }
-    if [ -n "$sha" ] && command -v sha256sum &>/dev/null; then
-        local got
-        got=$(sha256sum "$dest.part" | cut -d' ' -f1)
-        if [ "$got" != "$sha" ]; then
-            log_error "Checksum mismatch for $(basename "$dest")"
-            rm -f "$dest.part"; return 1
-        fi
     fi
     mv "$dest.part" "$dest"
+}
+
+# Paper/Purpur/Folia download Mojang's server jar on first start and fail
+# with "Hash check failed" when that download gets cut off. Fetch it here
+# instead, into the cache/ folder where the launcher looks for it.
+prefetch_mojang_jar() {
+    local version=$1
+    [ -z "$version" ] && return 0
+    command -v jq &>/dev/null || return 0
+    local dest="$SERVER_DIR/cache/mojang_$version.jar"
+    local meta_url info url sha
+    meta_url=$(api_get "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json" \
+        | jq -r --arg v "$version" '.versions[] | select(.id == $v) | .url' 2>/dev/null)
+    [ -z "$meta_url" ] && return 0
+    info=$(api_get "$meta_url") || return 0
+    url=$(echo "$info" | jq -r '.downloads.server.url // empty')
+    sha=$(echo "$info" | jq -r '.downloads.server.sha1 // empty')
+    [ -z "$url" ] && return 0
+    file_hash_ok "$dest" "$sha" && return 0
+
+    mkdir -p "$SERVER_DIR/cache"
+    log_step "Downloading Minecraft $version server files from Mojang..."
+    download_file "$url" "$dest" "$sha" && log_success "Mojang server jar verified" || {
+        log_error "Could not download the Mojang jar - check your connection and try again"
+        return 1
+    }
+}
+
+# Run before every start: make sure the Mojang jar is there and intact
+prepare_start() {
+    [ -f "$SERVER_DIR/.mcms-server" ] || return 0
+    local version
+    version=$(awk '{print $2}' "$SERVER_DIR/.mcms-server")
+    # Checks the hash of an existing jar too (a bad one gets replaced);
+    # skips quietly when offline
+    prefetch_mojang_jar "$version"
 }
 
 check_internet() {
@@ -617,6 +671,7 @@ download_server_jar() {
         *) download_paper "$version" "$build" ;;
     esac || { log_error "Download failed!"; exit 1; }
     echo "$SERVER_TYPE $version $build" > "$SERVER_DIR/.mcms-server"
+    prefetch_mojang_jar "$version"
 }
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1569,6 +1624,7 @@ server_installed() {
 
 start_background() {
     server_installed || return 1
+    prepare_start || return 1
     command -v termux-wake-lock &>/dev/null && termux-wake-lock
     (cd "$SERVER_DIR" && ./start-background.sh)
 }
@@ -1671,7 +1727,7 @@ main_menu() {
             4) check_environment; install_dependencies; setup_tunnels; pause ;;
             j|5) check_environment; select_java; pause ;;
             v|6) check_environment; install_dependencies; update_server; pause ;;
-            s|7) server_installed && (cd "$SERVER_DIR" && ./start.sh); pause ;;
+            s|7) server_installed && prepare_start && (cd "$SERVER_DIR" && ./start.sh); pause ;;
             b) start_background; pause ;;
             c) open_console ;;
             x) stop_server; pause ;;
@@ -1826,10 +1882,10 @@ case "$1" in
         if [ -n "$2" ]; then install_java "$2"; else select_java; fi
         ;;
     --start|-s)
-        [ -f "$SERVER_DIR/start.sh" ] && { cd "$SERVER_DIR"; ./start.sh; } || log_error "Server not installed!"
+        server_installed && prepare_start && { cd "$SERVER_DIR"; ./start.sh; }
         ;;
     --background|-b)
-        [ -f "$SERVER_DIR/start-background.sh" ] && { cd "$SERVER_DIR"; ./start-background.sh; } || log_error "Server not installed!"
+        start_background
         ;;
     --status)
         show_status
