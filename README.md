@@ -65,6 +65,10 @@ use only stable builds, choose "stable builds only" when picking a version.
 - **No proot needed** - Runs straight in Termux, or in proot-distro / normal Linux
 - **Mobile Optimized** - Aikar's flags + compact object headers on Java 25
 - **Easy controls** - Start, stop, console and world backups from the menu
+- **Plugin installer** - Popular plugins or search all of Modrinth; right version picked, dependencies included
+- **Any version can join** - One-tap ViaVersion + ViaBackwards
+- **Settings & players menus** - MOTD, whitelist, game mode, PvP... and op, kick, ban without the console
+- **Live stats** - TPS, players, server RAM/CPU, phone RAM, battery and temperature
 - **Safe downloads** - Checksum-verified jars, update notice on the main screen
 
 ## Commands
@@ -82,6 +86,12 @@ use only stable builds, choose "stable builds only" when picking a version.
 | `./mcms.sh --console` | Open the server console |
 | `./mcms.sh --stop` | Stop the server safely |
 | `./mcms.sh --backup` | Back up worlds, plugins, configs |
+| `./mcms.sh --plugins` | Install/remove plugins |
+| `./mcms.sh --via` | Add ViaVersion + ViaBackwards |
+| `./mcms.sh --settings` | Edit server settings |
+| `./mcms.sh --players` | Op, kick, ban, whitelist |
+| `./mcms.sh --stats` | Live stats |
+| `./mcms.sh --cmd "say hi"` | Run a console command |
 | `./mcms.sh --changelog` | What's new |
 | `./mcms.sh --java 25` | Install a Java version |
 | `./mcms.sh --status` | Show status |

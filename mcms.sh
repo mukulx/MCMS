@@ -12,7 +12,7 @@
 set -e
 
 # Version
-MCMS_VERSION="2.0.2"
+MCMS_VERSION="2.1.0"
 MCMS_REPO="https://github.com/mukulx/MCMS"
 MCMS_RAW="https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh"
 
@@ -153,6 +153,13 @@ cached_latest_version() {
 
 show_changelog() {
     section "What's new in MCMS"
+    echo -e "  ${GREEN}${BOLD}v2.1.0${NC}"
+    echo -e "   • Plugin installer: popular picks + search all of Modrinth, update, remove"
+    echo -e "   • One-tap ViaVersion + ViaBackwards so any version can join"
+    echo -e "   • Settings menu: MOTD, max players, whitelist, game mode, PvP, distances..."
+    echo -e "   • Players menu: op, kick, ban, whitelist, /say, any command"
+    echo -e "   • Live stats: TPS, players, server RAM/CPU, phone RAM, battery & temperature"
+    echo ""
     echo -e "  ${GREEN}${BOLD}v2.0.2${NC}"
     echo -e "   • Fixed 'Hash check failed for mojang_*.jar' on first start"
     echo -e "   • Downloads resume and retry on flaky mobile data"
@@ -1645,7 +1652,7 @@ stop_server() {
         log_info "Server is not running"
     else
         log_step "Stopping server"
-        screen -S minecraft -p 0 -X stuff "stop$(printf '\r')"
+        server_cmd "stop"
         local i
         for i in $(seq 1 60); do
             is_running minecraft || break
@@ -1664,7 +1671,7 @@ backup_world() {
     server_installed || return 1
     log_step "Backing up server"
     if is_running minecraft; then
-        screen -S minecraft -p 0 -X stuff "save-all flush$(printf '\r')"
+        server_cmd "save-all flush"
         sleep 3
     fi
     local dest="$SERVER_DIR/backups/backup-$(date +%Y-%m-%d_%H-%M).tar.gz"
@@ -1689,6 +1696,487 @@ do_mcms_update() {
 # Main Menu
 # ─────────────────────────────────────────────────────────────────────
 
+# ─────────────────────────────────────────────────────────────────────
+# Console helpers
+# ─────────────────────────────────────────────────────────────────────
+
+LOG_FILE_REL="logs/latest.log"
+
+# Type a command into the running server console
+server_cmd() {
+    is_running minecraft || return 1
+    screen -S minecraft -p 0 -X stuff "$*$(printf '\r')"
+}
+
+# Run a console command and print what the server answered
+server_cmd_output() {
+    local cmd=$1 wait=${2:-1.5} log="$SERVER_DIR/$LOG_FILE_REL" before=0
+    [ -f "$log" ] && before=$(wc -l < "$log")
+    server_cmd "$cmd" || { log_error "Server is not running"; return 1; }
+    sleep "$wait"
+    tail -n +"$((before + 1))" "$log" 2>/dev/null \
+        | sed -E 's/\x1b\[[0-9;]*m//g; s/§.//g; s/^\[[^]]*\] *(\[[^]]*\])?:? *//' \
+        | grep -v '^$' | sed 's/^/    /'
+}
+
+require_running() {
+    is_running minecraft && return 0
+    log_warn "Start the server first (s or b in the main menu)"
+    return 1
+}
+
+restart_server() {
+    server_installed || return 1
+    stop_server
+    sleep 1
+    start_background
+}
+
+# Ask to restart when a change needs it
+offer_restart() {
+    if is_running minecraft; then
+        read -rp "  Restart the server now to apply? (y/N): " r
+        [[ "$r" =~ ^[Yy]$ ]] && restart_server
+    else
+        log_info "Changes apply next time you start the server"
+    fi
+}
+
+server_version() { awk '{print $2}' "$SERVER_DIR/.mcms-server" 2>/dev/null; }
+server_software() { awk '{print $1}' "$SERVER_DIR/.mcms-server" 2>/dev/null; }
+
+# ─────────────────────────────────────────────────────────────────────
+# Plugins (Modrinth)
+# ─────────────────────────────────────────────────────────────────────
+
+MODRINTH_API="https://api.modrinth.com/v2"
+PLUGIN_DB_REL="plugins/.mcms-plugins"   # lines: "<project id> <slug> <file>"
+
+# slug|name|what it does
+POPULAR_PLUGINS=(
+    "essentialsx|EssentialsX|/home, /tpa, /warp, /spawn, kits"
+    "luckperms|LuckPerms|ranks and permissions"
+    "worldedit|WorldEdit|fast building tools"
+    "worldguard|WorldGuard|protect spawn and areas"
+    "coreprotect|CoreProtect|see and undo griefing"
+    "griefprevention|GriefPrevention|players claim their land"
+    "chunky|Chunky|pre-generate the world (less lag)"
+    "skinsrestorer|SkinsRestorer|skins on offline-mode servers"
+    "tab-was-taken|TAB|custom tab list and name tags"
+    "multiverse-core|Multiverse-Core|multiple worlds"
+    "simple-voice-chat|Simple Voice Chat|proximity voice chat"
+)
+
+plugin_loaders() {
+    if [ "$(server_software)" = "folia" ]; then echo '["folia"]'
+    else echo '["paper","spigot","bukkit","purpur"]'
+    fi
+}
+
+uri() { jq -rn --arg v "$1" '$v|@uri'; }
+
+# plugin_install <slug or project id> [depth]
+plugin_install() {
+    local project=$1 depth=${2:-0}
+    local version loaders db="$SERVER_DIR/$PLUGIN_DB_REL"
+    version=$(server_version)
+    [ -z "$version" ] && { log_error "Install a server first"; return 1; }
+    loaders=$(plugin_loaders)
+    mkdir -p "$SERVER_DIR/plugins"; touch "$db"
+
+    local info id slug title
+    info=$(api_get "$MODRINTH_API/project/$project") || { log_error "Plugin '$project' not found"; return 1; }
+    id=$(echo "$info" | jq -r .id); slug=$(echo "$info" | jq -r .slug); title=$(echo "$info" | jq -r .title)
+    # Dependencies that are already installed are skipped
+    [ "$depth" -gt 0 ] && grep -q "^$id " "$db" && return 0
+
+    local base="$MODRINTH_API/project/$id/version?loaders=$(uri "$loaders")"
+    local pick_q='(map(select(.version_type == "release"))[0]) // .[0] // empty'
+    local pick
+    pick=$(api_get "$base&game_versions=$(uri "[\"$version\"]")" | jq -c "$pick_q" 2>/dev/null)
+    if [ -z "$pick" ]; then
+        pick=$(api_get "$base" | jq -c "$pick_q" 2>/dev/null)
+        [ -z "$pick" ] && { log_error "$title has no build for ${SERVER_TYPE:-this server}"; return 1; }
+        log_warn "$title doesn't list $version yet, using its newest build (may not work)"
+    fi
+
+    local file url name sha vnum
+    file=$(echo "$pick" | jq -c '(.files | map(select(.primary))[0]) // .files[0]')
+    url=$(echo "$file" | jq -r .url); name=$(echo "$file" | jq -r .filename)
+    sha=$(echo "$file" | jq -r '.hashes.sha1 // empty'); vnum=$(echo "$pick" | jq -r .version_number)
+
+    # Required dependencies first (e.g. ViaBackwards needs ViaVersion)
+    local dep
+    if [ "$depth" -lt 3 ]; then
+        for dep in $(echo "$pick" | jq -r '.dependencies[]? | select(.dependency_type == "required") | .project_id // empty'); do
+            plugin_install "$dep" $((depth + 1))
+        done
+    fi
+
+    # Remove the old jar when updating
+    local old
+    old=$(awk -v id="$id" '$1 == id {print $3}' "$db")
+    [ -n "$old" ] && [ "$old" != "$name" ] && rm -f "$SERVER_DIR/plugins/$old"
+
+    printf "  ${CYAN}↓${NC} %s ${DIM}%s${NC}\n" "$title" "$vnum"
+    download_file "$url" "$SERVER_DIR/plugins/$name" "$sha" || { log_error "$title download failed"; return 1; }
+    { grep -v "^$id " "$db"; echo "$id $slug $name"; } > "$db.tmp" && mv "$db.tmp" "$db"
+    log_success "$title installed"
+}
+
+plugin_list_installed() {
+    local db="$SERVER_DIR/$PLUGIN_DB_REL" f n=0
+    for f in "$SERVER_DIR"/plugins/*.jar; do
+        [ -f "$f" ] || continue
+        n=$((n + 1))
+        printf "  ${DIM}%2d${NC}  %s\n" "$n" "$(basename "$f")"
+    done
+    [ $n -eq 0 ] && echo -e "  ${DIM}No plugins yet${NC}"
+}
+
+plugin_remove() {
+    local jars=() f
+    for f in "$SERVER_DIR"/plugins/*.jar; do [ -f "$f" ] && jars+=("$f"); done
+    [ ${#jars[@]} -eq 0 ] && { log_info "No plugins installed"; return; }
+    section "Remove a plugin"
+    plugin_list_installed
+    echo ""
+    read -rp "  Number to remove (Enter to cancel): " n
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#jars[@]} ] || return
+    local jar=${jars[$((n - 1))]} name
+    name=$(basename "$jar")
+    rm -f "$jar"
+    local db="$SERVER_DIR/$PLUGIN_DB_REL"
+    [ -f "$db" ] && awk -v f="$name" '$3 != f' "$db" > "$db.tmp" && mv "$db.tmp" "$db"
+    log_success "Removed $name ${DIM}(its config folder was kept)${NC}"
+}
+
+plugin_update_all() {
+    local db="$SERVER_DIR/$PLUGIN_DB_REL" id slug file
+    [ -s "$db" ] || { log_info "No plugins installed through MCMS"; return; }
+    log_step "Updating plugins"
+    while read -r id slug file; do
+        plugin_install "$id"
+    done < <(cat "$db")
+}
+
+plugin_search() {
+    local q version hits
+    read -rp "  Search Modrinth for: " q
+    [ -z "$q" ] && return
+    version=$(server_version)
+    local cat="paper"; [ "$(server_software)" = "folia" ] && cat="folia"
+    local facets="[[\"project_type:plugin\"],[\"categories:$cat\"],[\"versions:$version\"]]"
+    hits=$(api_get "$MODRINTH_API/search?limit=10&query=$(uri "$q")&facets=$(uri "$facets")") || { log_error "Search failed"; return; }
+    local count
+    count=$(echo "$hits" | jq '.hits | length')
+    [ "$count" -eq 0 ] && { log_warn "Nothing found for '$q' on $version"; return; }
+    section "Results for '$q'"
+    echo "$hits" | jq -r '.hits | to_entries[] | "\(.key + 1)\t\(.value.title)\t\(.value.description[0:45])\t\(.value.downloads)"' \
+        | while IFS=$'\t' read -r i t d dl; do
+            printf "  ${GREEN}${BOLD}%2s${NC}  %-24s ${DIM}%s${NC}\n" "$i" "${t:0:24}" "$d"
+        done
+    echo ""
+    read -rp "  Install which? (number, Enter to cancel): " n
+    [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le "$count" ] || return
+    plugin_install "$(echo "$hits" | jq -r ".hits[$((n - 1))].project_id")"
+}
+
+plugins_menu() {
+    server_installed || return 1
+    [ -n "$(server_version)" ] || { log_error "Reinstall the server with MCMS 2.x to use the plugin installer"; return 1; }
+    local changed=false
+    while true; do
+        print_banner
+        section "Installed plugins  ${DIM}($(server_software) $(server_version))${NC}"
+        plugin_list_installed
+        section "Popular"
+        local i=1 entry slug name desc
+        for entry in "${POPULAR_PLUGINS[@]}"; do
+            IFS='|' read -r slug name desc <<< "$entry"
+            local mark=""
+            grep -q " $slug " "$SERVER_DIR/$PLUGIN_DB_REL" 2>/dev/null && mark=" ${GREEN}✓${NC}"
+            printf "  ${GREEN}${BOLD}%3s${NC}  %-28b ${DIM}%s${NC}\n" "$i" "$name$mark" "$desc"
+            i=$((i + 1))
+        done
+        section "Actions"
+        menu_item f "Search all plugins" "Modrinth"
+        menu_item u "Update all" ""
+        menu_item d "Remove a plugin" ""
+        menu_item 0 "Back" ""
+        echo ""
+        read -rp "  Select › " c
+        case ${c,,} in
+            0|q|"") break ;;
+            f) plugin_search && changed=true; pause ;;
+            u) plugin_update_all && changed=true; pause ;;
+            d) plugin_remove && changed=true; pause ;;
+            *)
+                if [[ "$c" =~ ^[0-9]+$ ]] && [ "$c" -ge 1 ] && [ "$c" -le ${#POPULAR_PLUGINS[@]} ]; then
+                    IFS='|' read -r slug name desc <<< "${POPULAR_PLUGINS[$((c - 1))]}"
+                    plugin_install "$slug" && changed=true
+                    [ "$slug" = "simple-voice-chat" ] && log_info "Voice chat uses UDP port 24454 (add it in playit too)"
+                    pause
+                fi
+                ;;
+        esac
+    done
+    [ "$changed" = true ] && offer_restart
+}
+
+# Let players on other Minecraft versions join
+install_via() {
+    server_installed || return 1
+    log_step "Installing ViaVersion + ViaBackwards"
+    echo -e "  ${DIM}Newer clients can join with ViaVersion, older ones with ViaBackwards${NC}"
+    plugin_install viaversion && plugin_install viabackwards && offer_restart
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Settings (server.properties)
+# ─────────────────────────────────────────────────────────────────────
+
+prop_get() {
+    grep -m1 "^$1=" "$SERVER_DIR/server.properties" 2>/dev/null | cut -d= -f2-
+}
+
+prop_set() {
+    local f="$SERVER_DIR/server.properties"
+    touch "$f"
+    K="$1" V="$2" awk -F= '
+        $1 == ENVIRON["K"] { print ENVIRON["K"] "=" ENVIRON["V"]; done = 1; next }
+        { print }
+        END { if (!done) print ENVIRON["K"] "=" ENVIRON["V"] }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+}
+
+# MOTD as plain text, without color codes
+motd_plain() { prop_get motd | sed -E 's/\\u00[aA]7.//g; s/§.//g'; }
+
+on_off() { [ "$1" = true ] && echo "${GREEN}on${NC}" || echo "${DIM}off${NC}"; }
+
+settings_menu() {
+    server_installed || return 1
+    local changed=false
+    while true; do
+        print_banner
+        section "Server settings"
+        menu_item 1  "MOTD"              "$(motd_plain)"
+        menu_item 2  "Max players"       "$(prop_get max-players)"
+        menu_item 3  "Game mode"         "$(prop_get gamemode)"
+        menu_item 4  "Difficulty"        "$(prop_get difficulty)"
+        menu_item 5  "Whitelist"         "$(prop_get white-list)"
+        menu_item 6  "Online mode"       "$(prop_get online-mode)  (true = premium accounts only)"
+        menu_item 7  "PvP"               "$(prop_get pvp)"
+        menu_item 8  "View distance"     "$(prop_get view-distance) chunks"
+        menu_item 9  "Simulation dist."  "$(prop_get simulation-distance) chunks"
+        menu_item 10 "World seed"        "$(prop_get level-seed) (new worlds only)"
+        echo ""
+        menu_item r "Restart server now" ""
+        menu_item 0 "Back" ""
+        echo ""
+        read -rp "  Select › " c
+        local v
+        case ${c,,} in
+            0|q|"") break ;;
+            r) restart_server; changed=false; pause ;;
+            1)
+                echo -e "  ${DIM}Color codes allowed: &a green, &b aqua, &e yellow, &c red, &l bold${NC}"
+                read -rp "  New MOTD: " v
+                [ -n "$v" ] && { prop_set motd "$(echo "$v" | sed 's/&\([0-9a-fk-or]\)/\\u00A7\1/g')"; changed=true; }
+                ;;
+            2) read -rp "  Max players: " v
+               [[ "$v" =~ ^[0-9]+$ ]] && { prop_set max-players "$v"; changed=true; } ;;
+            3) echo -e "  ${GREEN}1${NC} survival  ${GREEN}2${NC} creative  ${GREEN}3${NC} adventure  ${GREEN}4${NC} spectator"
+               read -rp "  Game mode: " v
+               case $v in 1) v=survival;; 2) v=creative;; 3) v=adventure;; 4) v=spectator;; *) v="";; esac
+               [ -n "$v" ] && { prop_set gamemode "$v"; server_cmd "defaultgamemode $v"; changed=true; } ;;
+            4) echo -e "  ${GREEN}1${NC} peaceful  ${GREEN}2${NC} easy  ${GREEN}3${NC} normal  ${GREEN}4${NC} hard"
+               read -rp "  Difficulty: " v
+               case $v in 1) v=peaceful;; 2) v=easy;; 3) v=normal;; 4) v=hard;; *) v="";; esac
+               # Applies live, no restart needed
+               [ -n "$v" ] && { prop_set difficulty "$v"; server_cmd "difficulty $v"; log_success "Difficulty: $v"; sleep 1; } ;;
+            5) if [ "$(prop_get white-list)" = true ]; then v=false; else v=true; fi
+               prop_set white-list "$v"; prop_set enforce-whitelist "$v"
+               server_cmd "whitelist $([ "$v" = true ] && echo on || echo off)"
+               log_success "Whitelist: $v"
+               [ "$v" = true ] && log_info "Add players under Players → Whitelist add"
+               sleep 1 ;;
+            6) if [ "$(prop_get online-mode)" = true ]; then v=false; else v=true; fi
+               prop_set online-mode "$v"; changed=true
+               [ "$v" = false ] && log_warn "Offline mode: anyone can join with any name - use a whitelist or AuthMe"
+               sleep 1 ;;
+            7) if [ "$(prop_get pvp)" = false ]; then v=true; else v=false; fi
+               prop_set pvp "$v"; changed=true ;;
+            8) read -rp "  View distance (2-32, phones: 6-10): " v
+               [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 2 ] && [ "$v" -le 32 ] && { prop_set view-distance "$v"; changed=true; } ;;
+            9) read -rp "  Simulation distance (2-32, phones: 4-6): " v
+               [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge 2 ] && [ "$v" -le 32 ] && { prop_set simulation-distance "$v"; changed=true; } ;;
+            10) read -rp "  Seed (blank = random): " v
+                prop_set level-seed "$v"
+                log_info "The seed is used when a new world is made (delete the world folders to regenerate)"
+                sleep 2 ;;
+        esac
+    done
+    [ "$changed" = true ] && offer_restart
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Players
+# ─────────────────────────────────────────────────────────────────────
+
+json_names() {
+    [ -s "$1" ] && jq -r '.[].name' "$1" 2>/dev/null | paste -sd, - | sed 's/,/, /g'
+}
+
+players_menu() {
+    server_installed || return 1
+    while true; do
+        print_banner
+        section "Players"
+        local ops wl
+        ops=$(json_names "$SERVER_DIR/ops.json"); wl=$(json_names "$SERVER_DIR/whitelist.json")
+        status_row "Ops" "${ops:-${DIM}none${NC}}"
+        status_row "Whitelist" "${wl:-${DIM}none${NC}} ${DIM}($(prop_get white-list | sed 's/true/on/;s/false/off/'))${NC}"
+        if is_running minecraft; then
+            echo ""
+            server_cmd_output "list" 1
+        else
+            echo -e "\n  ${YELLOW}!${NC} Server is stopped - start it to manage players"
+        fi
+        section "Actions"
+        menu_item 1 "Op (admin)" ""
+        menu_item 2 "De-op" ""
+        menu_item 3 "Whitelist add" ""
+        menu_item 4 "Whitelist remove" ""
+        menu_item 5 "Kick" ""
+        menu_item 6 "Ban" ""
+        menu_item 7 "Unban" ""
+        menu_item 8 "Message everyone" "/say"
+        menu_item 9 "Run a command" "any console command"
+        menu_item 0 "Back" ""
+        echo ""
+        read -rp "  Select › " c
+        local cmd="" p
+        case ${c,,} in
+            0|q|"") break ;;
+            1|2|3|4|5|6|7)
+                require_running || { pause; continue; }
+                read -rp "  Player name: " p
+                [[ "$p" =~ ^[A-Za-z0-9_.]{2,16}$ ]] || { log_error "Invalid name"; pause; continue; }
+                case $c in
+                    1) cmd="op $p" ;;            2) cmd="deop $p" ;;
+                    3) cmd="whitelist add $p" ;; 4) cmd="whitelist remove $p" ;;
+                    5) read -rp "  Reason (optional): " r; cmd="kick $p $r" ;;
+                    6) read -rp "  Reason (optional): " r; cmd="ban $p $r" ;;
+                    7) cmd="pardon $p" ;;
+                esac ;;
+            8) require_running || { pause; continue; }
+               read -rp "  Message: " p; [ -n "$p" ] && cmd="say $p" ;;
+            9) require_running || { pause; continue; }
+               read -rp "  Command (no /): " p; cmd="${p#/}" ;;
+        esac
+        if [ -n "$cmd" ]; then
+            echo ""
+            server_cmd_output "$cmd" 1.5
+            pause
+        fi
+    done
+}
+
+# ─────────────────────────────────────────────────────────────────────
+# Live stats
+# ─────────────────────────────────────────────────────────────────────
+
+server_pid() { pgrep -f -- '-jar server.jar' 2>/dev/null | head -1; }
+
+# CPU ticks used by a process so far
+proc_ticks() { awk '{print $14 + $15}' "/proc/$1/stat" 2>/dev/null; }
+
+battery_info() {
+    local b=/sys/class/power_supply/battery cap temp out=""
+    cap=$(cat $b/capacity 2>/dev/null)
+    temp=$(cat $b/temp 2>/dev/null)
+    [ -n "$cap" ] && out="$cap%"
+    [ -n "$temp" ] && out="$out  $(awk -v t="$temp" 'BEGIN{printf "%.1f°C", t/10}')"
+    if [ -z "$temp" ]; then
+        temp=$(cat /sys/class/thermal/thermal_zone0/temp 2>/dev/null)
+        [ -n "$temp" ] && out="$out  CPU $(awk -v t="$temp" 'BEGIN{printf "%.0f°C", (t > 1000 ? t/1000 : t)}')"
+    fi
+    echo "${out:-n/a (Android hides it)}"
+}
+
+bar() {
+    # bar <percent> - small usage bar
+    local p=${1%.*} w=20 i out="" color=$GREEN
+    [[ "$p" =~ ^[0-9]+$ ]] || p=0
+    [ "$p" -gt 100 ] && p=100
+    [ "$p" -ge 70 ] && color=$YELLOW
+    [ "$p" -ge 90 ] && color=$RED
+    local fill=$((p * w / 100))
+    out="$color"
+    for ((i = 0; i < w; i++)); do
+        [ $i -eq $fill ] && out="$out$DIM"
+        [ $i -lt $fill ] && out="$out█" || out="$out░"
+    done
+    printf "%b" "$out$NC"
+}
+
+live_stats() {
+    server_installed || return 1
+    local log="$SERVER_DIR/$LOG_FILE_REL" hz cores prev_ticks="" prev_time="" world_size disk
+    hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+    cores=$(nproc 2>/dev/null || echo 1)
+    world_size=$(du -sh "$SERVER_DIR"/world* 2>/dev/null | awk '{print $1}' | paste -sd+ - )
+    disk=$(df -h "$SERVER_DIR" 2>/dev/null | awk 'NR==2 {print $4 " free of " $2}')
+
+    while true; do
+        local pid tps="" players="" cpu="" ram="" up=""
+        pid=$(server_pid)
+        if [ -n "$pid" ] && is_running minecraft; then
+            server_cmd "tps"; server_cmd "list"
+            sleep 1
+            tps=$(grep -a "TPS from last" "$log" 2>/dev/null | tail -1 | sed -E 's/\x1b\[[0-9;]*m//g; s/§.//g; s/.*: *//; s/\*//g')
+            players=$(grep -aE "There are [0-9]+ (of a max of|/)" "$log" 2>/dev/null | tail -1 \
+                | sed -E 's/\x1b\[[0-9;]*m//g; s/§.//g; s/^\[[^]]*\] *(\[[^]]*\])?:? *//')
+            ram=$(ps -o rss= -p "$pid" 2>/dev/null | awk '{printf "%d", $1/1024}')
+            up=$(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' ')
+            local ticks now
+            ticks=$(proc_ticks "$pid"); now=$(date +%s.%N)
+            if [ -n "$prev_ticks" ] && [ -n "$ticks" ]; then
+                cpu=$(awk -v t="$ticks" -v pt="$prev_ticks" -v n="$now" -v pn="$prev_time" -v hz="$hz" -v c="$cores" \
+                    'BEGIN { d = n - pn; if (d > 0) printf "%.0f", (t - pt) / hz / d / c * 100; else print 0 }')
+            fi
+            prev_ticks=$ticks; prev_time=$now
+        fi
+
+        local mem_total mem_used mem_pct
+        read -r mem_total mem_used < <(free -m 2>/dev/null | awk '/^Mem:/ {print $2, $3}')
+        mem_pct=$(( ${mem_used:-0} * 100 / ${mem_total:-1} ))
+
+        clear
+        echo -e "\n  ${GREEN}${BOLD}MCMS Live Stats${NC}  ${DIM}$(date +%H:%M:%S) · refreshes every few seconds · any key to exit${NC}"
+        section "Server"
+        if [ -n "$pid" ]; then
+            status_row "State" "${GREEN}● running${NC}  ${DIM}up ${up:-?}${NC}"
+            status_row "Software" "$(server_software) $(server_version)"
+            status_row "TPS" "${tps:-${DIM}waiting...${NC}}  ${DIM}(20 = perfect)${NC}"
+            status_row "Players" "${players:-${DIM}waiting...${NC}}"
+            status_row "Server RAM" "${ram:-?} MB"
+            if [ -n "$cpu" ]; then status_row "Server CPU" "$(bar "$cpu") ${cpu}%"
+            else status_row "Server CPU" "${DIM}measuring...${NC}"; fi
+        else
+            status_row "State" "${DIM}○ stopped${NC}"
+        fi
+        section "Phone"
+        status_row "RAM" "$(bar "$mem_pct") ${mem_used:-?} / ${mem_total:-?} MB"
+        status_row "Battery" "$(battery_info)"
+        status_row "Storage" "${disk:-?}"
+        status_row "Worlds" "${world_size:-none yet}"
+        echo ""
+        read -rsn1 -t 3 _ && break
+    done
+}
+
 main_menu() {
     while true; do
         print_banner
@@ -1699,6 +2187,7 @@ main_menu() {
         menu_item 2 "Custom Setup" "pick software, version, world..."
         menu_item 3 "Add Bedrock support" "Geyser + Floodgate"
         menu_item 4 "Play with friends online" "playit.gg tunnel"
+        menu_item 5 "Let any version join" "ViaVersion + ViaBackwards"
 
         section "Server"
         if is_running minecraft; then
@@ -1708,8 +2197,14 @@ main_menu() {
             menu_item s "Start (this screen)" ""
             menu_item b "Start in background" "keeps running"
         fi
+        menu_item i "Live stats" "TPS, RAM, CPU, battery"
         menu_item v "Change version / update" ""
         menu_item k "Back up worlds" "keeps last 5"
+
+        section "Manage"
+        menu_item p "Plugins" "install from Modrinth"
+        menu_item e "Settings" "MOTD, players, whitelist..."
+        menu_item o "Players" "op, kick, ban, whitelist"
 
         section "More"
         menu_item j "Install Java" ""
@@ -1725,7 +2220,12 @@ main_menu() {
             2) check_environment; install_dependencies; custom_setup; pause ;;
             3) check_environment; install_dependencies; add_geyser; pause ;;
             4) check_environment; install_dependencies; setup_tunnels; pause ;;
-            j|5) check_environment; select_java; pause ;;
+            j) check_environment; select_java; pause ;;
+            5) check_environment; install_dependencies; install_via; pause ;;
+            i) live_stats ;;
+            p) install_dependencies; plugins_menu ;;
+            e) settings_menu ;;
+            o) install_dependencies; players_menu ;;
             v|6) check_environment; install_dependencies; update_server; pause ;;
             s|7) server_installed && prepare_start && (cd "$SERVER_DIR" && ./start.sh); pause ;;
             b) start_background; pause ;;
@@ -1772,6 +2272,12 @@ show_help() {
     echo "  --stop, -x         Stop server (and playit)"
     echo "  --console, -c      Open the server console"
     echo "  --backup, -k       Back up worlds/plugins/configs"
+    echo "  --plugins          Install/remove plugins"
+    echo "  --via              Add ViaVersion + ViaBackwards"
+    echo "  --settings         Edit server settings"
+    echo "  --players          Op, kick, ban, whitelist"
+    echo "  --stats, -i        Live stats (TPS, RAM, CPU)"
+    echo "  --cmd <command>    Run a console command"
     echo "  --status           Show status"
     echo "  --changelog        What's new"
     echo "  --update           Check for MCMS updates"
@@ -1899,6 +2405,24 @@ case "$1" in
         ;;
     --backup|-k)
         backup_world
+        ;;
+    --plugins)
+        check_environment; install_dependencies; plugins_menu
+        ;;
+    --via)
+        check_environment; install_dependencies; install_via
+        ;;
+    --settings)
+        settings_menu
+        ;;
+    --players)
+        players_menu
+        ;;
+    --stats|-i)
+        live_stats
+        ;;
+    --cmd)
+        shift; server_cmd_output "$*"
         ;;
     --changelog|--whats-new)
         show_changelog
