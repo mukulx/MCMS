@@ -4,7 +4,7 @@ Run a Minecraft server on your Android phone.
 
 ## Installation
 
-### Step 1: Install Proot Distro
+### Option A: One command (Termux)
 
 ```bash
 curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/install.sh -o install.sh && bash install.sh
@@ -12,44 +12,60 @@ curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/install.sh -o instal
 
 This will:
 - Update Termux
-- Install proot-distro
-- Let you choose Ubuntu or Debian
+- Let you pick how to run the server:
+  - **Termux directly** (no proot, recommended)
+  - **Ubuntu** or **Debian** through proot-distro
+- Download MCMS to `~/mcms` and start it
 
-### Step 2: Download MCMS (inside proot)
+### Option B: Manual (Termux, proot-distro, or any Debian/Ubuntu Linux)
 
 ```bash
 mkdir -p ~/mcms && cd ~/mcms
 curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh -o mcms.sh
 chmod +x mcms.sh
-```
-
-### Step 3: Run MCMS
-
-```bash
 ./mcms.sh
 ```
 
 ## Run Again
 
+If you used the installer, just type this in Termux (it logs into proot for you if needed):
+
 ```bash
-proot-distro login ubuntu
-cd ~/mcms && ./mcms.sh
+mcms
 ```
+
+Otherwise: `cd ~/mcms && ./mcms.sh` (after `proot-distro login ubuntu` if you use proot).
+
+Tip: run `termux-wake-lock` so Android doesn't kill the server in the background.
 
 ## Update MCMS
 
 ```bash
-cd ~/mcms
-curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh -o mcms.sh
+cd ~/mcms && ./mcms.sh --update
 ```
+
+## Supported Versions
+
+Every version on the PaperMC and Purpur download APIs, including the latest:
+
+- **1.21.x** (1.21.11) - Java 21
+- **26.x** (26.1, 26.2, 26.3, 26.4.1 ...) - Java 25
+- Older versions back to 1.8.8 (enter them manually)
+
+MCMS installs the right Java for the version you pick. New versions often
+only have experimental builds at first: MCMS uses them and warns you. To
+use only stable builds, choose "stable builds only" when picking a version.
 
 ## Features
 
 - **Paper, Purpur, Folia** - Choose your server software
 - **Geyser + Floodgate** - Bedrock player support
 - **playit.gg** - Free remote access
-- **Auto Java** - Installs Java 17/21
-- **Mobile Optimized** - Aikar's flags
+- **Auto Java** - Picks and installs Java 17/21/25 for your version
+- **No proot needed** - Runs straight in Termux, or in proot-distro / normal Linux
+- **Mobile Optimized** - Aikar's flags + compact object headers on Java 25
+- **Easy controls** - Start, stop, console and world backups from the menu
+- **Safe downloads** - Checksum-verified jars, update notice on the main screen
 
 ## Commands
 
@@ -62,12 +78,19 @@ curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh -o mcms.sh
 | `./mcms.sh --geyser` | Add Bedrock support |
 | `./mcms.sh --playit` | Setup playit.gg |
 | `./mcms.sh --start` | Start server |
-| `./mcms.sh --background` | Background mode |
+| `./mcms.sh --background` | Start in background (+ playit) |
+| `./mcms.sh --console` | Open the server console |
+| `./mcms.sh --stop` | Stop the server safely |
+| `./mcms.sh --backup` | Back up worlds, plugins, configs |
+| `./mcms.sh --changelog` | What's new |
+| `./mcms.sh --java 25` | Install a Java version |
+| `./mcms.sh --status` | Show status |
+| `./mcms.sh --update` | Update MCMS |
 
 ## Requirements
 
-- Android (aarch64)
-- [Termux](https://f-droid.org/packages/com.termux/) from F-Droid
+- Android (aarch64 or armv7) with [Termux](https://f-droid.org/packages/com.termux/) from F-Droid,
+  or any Debian/Ubuntu Linux
 - 2GB+ RAM
 
 ## Ports

@@ -4,14 +4,15 @@
 # MCMS - Minecraft Mobile Server
 # https://github.com/mukulx/MCMS
 # 
-# One-command Minecraft server setup for Termux Ubuntu proot
+# One-command Minecraft server setup for Android (Termux, with or
+# without proot-distro) and regular Debian/Ubuntu Linux
 # Supports: Paper, Purpur, Folia, Geyser, Floodgate, playit.gg
 # ═══════════════════════════════════════════════════════════════════
 
 set -e
 
 # Version
-MCMS_VERSION="1.0.0"
+MCMS_VERSION="2.0.0"
 MCMS_REPO="https://github.com/mukulx/MCMS"
 MCMS_RAW="https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh"
 
@@ -23,9 +24,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SERVER_DIR="$SCRIPT_DIR/minecraft-server"
 
 # APIs
-PAPER_API="https://api.papermc.io/v2"
+# PaperMC shut down its old v2 API; the Fill v3 API wants a User-Agent
+FILL_API="https://fill.papermc.io/v3"
 PURPUR_API="https://api.purpurmc.org/v2/purpur"
-FOLIA_API="https://api.papermc.io/v2"
+USER_AGENT="MCMS/$MCMS_VERSION (+https://github.com/mukulx/MCMS)"
 GEYSER_API="https://download.geysermc.org/v2/projects/geyser/versions/latest/builds/latest/downloads/spigot"
 FLOODGATE_API="https://download.geysermc.org/v2/projects/floodgate/versions/latest/builds/latest/downloads/spigot"
 
@@ -35,7 +37,8 @@ SELECTED_VERSION=""
 RAM_SETTING="auto"
 GAMEMODE="survival"
 DIFFICULTY="normal"
-JAVA_VERSION="21"
+JAVA_VERSION=""
+JAVA_BIN=""
 ENABLE_GEYSER=false
 ENABLE_PLAYIT=false
 PLAYIT_CONFIGURED=false
@@ -53,6 +56,7 @@ BLUE='\033[0;34m'
 CYAN='\033[0;36m'
 MAGENTA='\033[0;35m'
 BOLD='\033[1m'
+DIM='\033[2m'
 NC='\033[0m'
 
 # ─────────────────────────────────────────────────────────────────────
@@ -61,23 +65,104 @@ NC='\033[0m'
 
 print_banner() {
     clear
-    echo -e "${CYAN}${BOLD}"
-    echo "╔═══════════════════════════════════════════════════════════╗"
-    echo "║              MCMS - Minecraft Mobile Server               ║"
-    echo "║         Paper • Purpur • Folia • Geyser • playit          ║"
-    echo "║                    v${MCMS_VERSION}                       ║"
-    echo "╚═══════════════════════════════════════════════════════════╝"
-    echo -e "${NC}"
+    echo -e "${GREEN}${BOLD}"
+    echo "   ███╗   ███╗ ██████╗███╗   ███╗███████╗"
+    echo "   ████╗ ████║██╔════╝████╗ ████║██╔════╝"
+    echo "   ██╔████╔██║██║     ██╔████╔██║███████╗"
+    echo "   ██║╚██╔╝██║██║     ██║╚██╔╝██║╚════██║"
+    echo "   ██║ ╚═╝ ██║╚██████╗██║ ╚═╝ ██║███████║"
+    echo "   ╚═╝     ╚═╝ ╚═════╝╚═╝     ╚═╝╚══════╝"
+    echo -e "${NC}${DIM}   Minecraft Mobile Server  ·  v${MCMS_VERSION}  ·  $(env_name)${NC}"
+    local latest
+    latest=$(cached_latest_version)
+    if [ -n "$latest" ] && version_newer "$latest" "$MCMS_VERSION"; then
+        echo -e "   ${YELLOW}${BOLD}★ Update available: v$MCMS_VERSION → v$latest${NC}${YELLOW}  (press U)${NC}"
+    fi
+    echo ""
 }
 
-log_info()    { echo -e "${BLUE}[INFO]${NC} $1"; }
-log_success() { echo -e "${GREEN}[OK]${NC} $1"; }
-log_warn()    { echo -e "${YELLOW}[WARN]${NC} $1"; }
-log_error()   { echo -e "${RED}[ERROR]${NC} $1"; }
-log_step()    { echo -e "${MAGENTA}[STEP]${NC} $1"; }
+log_info()    { echo -e "  ${BLUE}›${NC} $1"; }
+log_success() { echo -e "  ${GREEN}✓${NC} $1"; }
+log_warn()    { echo -e "  ${YELLOW}!${NC} $1"; }
+log_error()   { echo -e "  ${RED}✗${NC} $1"; }
+log_step()    { echo -e "\n${MAGENTA}${BOLD}▸ $1${NC}"; }
 
 separator() {
-    echo -e "${CYAN}─────────────────────────────────────────────────${NC}"
+    echo -e "${DIM}  ──────────────────────────────────────────────${NC}"
+}
+
+# Header for a menu section
+section() {
+    echo ""
+    echo -e "  ${CYAN}${BOLD}$1${NC}"
+    separator
+}
+
+# Menu entry: key, label, optional hint
+menu_item() {
+    printf "  ${GREEN}${BOLD}%3s${NC}  %-28b ${DIM}%s${NC}\n" "$1" "$2" "$3"
+}
+
+pause() {
+    echo ""
+    read -rp "  Press Enter to continue..." _
+}
+
+# spin "message" command... - runs a quiet command with a spinner
+spin() {
+    local msg=$1; shift
+    local log="$SCRIPT_DIR/.mcms-cache/last-command.log"
+    mkdir -p "$SCRIPT_DIR/.mcms-cache"
+    if [ ! -t 1 ]; then
+        "$@" >"$log" 2>&1; return $?
+    fi
+    "$@" >"$log" 2>&1 &
+    local pid=$! i=0 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    while kill -0 "$pid" 2>/dev/null; do
+        printf "\r  ${CYAN}%s${NC} %s" "${frames:i++%${#frames}:1}" "$msg"
+        sleep 0.1
+    done
+    wait "$pid"; local rc=$?
+    if [ $rc -eq 0 ]; then
+        printf "\r  ${GREEN}✓${NC} %s\033[K\n" "$msg"
+    else
+        printf "\r  ${RED}✗${NC} %s ${DIM}(see %s)${NC}\033[K\n" "$msg" "$log"
+    fi
+    return $rc
+}
+
+# version_newer A B -> true if A > B
+version_newer() {
+    [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]
+}
+
+# Latest MCMS version, checked at most every 12h, never blocks for long
+cached_latest_version() {
+    local cache="$SCRIPT_DIR/.mcms-cache/latest-version"
+    local now; now=$(date +%s)
+    if [ -f "$cache" ] && [ $((now - $(stat -c %Y "$cache" 2>/dev/null || echo 0))) -lt 43200 ]; then
+        cat "$cache"; return
+    fi
+    mkdir -p "$SCRIPT_DIR/.mcms-cache"
+    local v
+    v=$(curl -fsL -m 3 "$MCMS_RAW" 2>/dev/null | grep -m1 '^MCMS_VERSION=' | cut -d'"' -f2)
+    # Cache even a failed check so offline menus stay instant
+    echo "$v" > "$cache"
+    echo "$v"
+}
+
+show_changelog() {
+    section "What's new in MCMS"
+    echo -e "  ${GREEN}${BOLD}v2.0.0${NC}"
+    echo -e "   • Works again: moved to PaperMC's new download API (old one was shut down)"
+    echo -e "   • Supports 1.21.11 and the new 26.x versions (26.1 → 26.4.1 and newer)"
+    echo -e "   • Experimental builds for brand new versions, or stable builds only"
+    echo -e "   • Picks and installs the right Java automatically (17 / 21 / 25)"
+    echo -e "   • Runs straight in Termux, no proot needed (proot + normal Linux still work)"
+    echo -e "   • Downloads are checksum-verified, no more broken half-downloaded jars"
+    echo -e "   • playit.gg updated, also works in plain Termux"
+    echo -e "   • New menu: start in background, console, stop, world backups"
+    echo -e "   • Update notice on the main screen"
 }
 
 confirm() {
@@ -86,16 +171,92 @@ confirm() {
     [[ "$response" =~ ^[Yy]$ ]]
 }
 
-check_environment() {
-    if [ ! -f "/etc/os-release" ]; then
-        log_error "Run this inside Ubuntu proot!"
-        log_info "First: proot-distro login ubuntu"
-        exit 1
+# Where are we running?
+#   termux - plain Termux on Android (no proot), uses pkg
+#   apt    - Ubuntu/Debian: proot-distro on Android, or a normal Linux box
+IS_TERMUX=false
+if [ ! -f /etc/os-release ] && { [ -n "$TERMUX_VERSION" ] || [[ "$PREFIX" == *com.termux* ]]; }; then
+    IS_TERMUX=true
+fi
+
+SUDO=""
+if [ "$IS_TERMUX" = false ] && [ "$(id -u)" -ne 0 ] && command -v sudo &>/dev/null; then
+    SUDO="sudo"
+fi
+
+env_name() {
+    if [ "$IS_TERMUX" = true ]; then
+        echo "Termux (native)"
+    elif [ -d /data/data/com.termux ] || [ -n "$PROOT_DISTRO" ] || grep -qi proot /proc/self/status 2>/dev/null; then
+        echo "$(. /etc/os-release; echo "$PRETTY_NAME") (proot)"
+    elif [ -f /etc/os-release ]; then
+        echo "$(. /etc/os-release; echo "$PRETTY_NAME")"
+    else
+        uname -s
     fi
 }
 
+check_environment() {
+    if [ "$IS_TERMUX" = true ]; then
+        return 0
+    fi
+    if ! command -v apt-get &>/dev/null; then
+        log_error "Unsupported system: MCMS needs Termux or a Debian/Ubuntu (apt) system"
+        log_info "On Android: run it straight in Termux, or inside 'proot-distro login ubuntu'"
+        exit 1
+    fi
+    if [ "$(id -u)" -ne 0 ] && [ -z "$SUDO" ]; then
+        log_error "Run as root or install sudo"
+        exit 1
+    fi
+    # Ask for the sudo password up front, not hidden behind a spinner
+    [ -n "$SUDO" ] && { sudo -v || exit 1; }
+}
+
+pkg_update() {
+    # Once per run is enough
+    [ "$PKG_UPDATED" = true ] && return 0
+    PKG_UPDATED=true
+    if [ "$IS_TERMUX" = true ]; then
+        spin "Refreshing package lists" bash -c 'yes | pkg update -y'
+    else
+        spin "Refreshing package lists" $SUDO apt-get update -y
+    fi
+}
+
+pkg_install() {
+    if [ "$IS_TERMUX" = true ]; then
+        pkg install -y "$@"
+    else
+        DEBIAN_FRONTEND=noninteractive $SUDO apt-get install -y "$@"
+    fi
+}
+
+# curl with the User-Agent the APIs ask for
+api_get() {
+    curl -fsSL --connect-timeout 15 -A "$USER_AGENT" "$1"
+}
+
+# download <url> <dest> [sha256]
+download_file() {
+    local url=$1 dest=$2 sha=$3
+    curl -fL --connect-timeout 15 --retry 3 -A "$USER_AGENT" --progress-bar -o "$dest.part" "$url" || {
+        rm -f "$dest.part"; return 1
+    }
+    if [ -n "$sha" ] && command -v sha256sum &>/dev/null; then
+        local got
+        got=$(sha256sum "$dest.part" | cut -d' ' -f1)
+        if [ "$got" != "$sha" ]; then
+            log_error "Checksum mismatch for $(basename "$dest")"
+            rm -f "$dest.part"; return 1
+        fi
+    fi
+    mv "$dest.part" "$dest"
+}
+
 check_internet() {
-    if ! curl -s --head --connect-timeout 5 https://google.com > /dev/null; then
+    if ! curl -s --head --connect-timeout 8 https://fill.papermc.io > /dev/null && \
+       ! curl -s --head --connect-timeout 8 https://github.com > /dev/null; then
         log_error "No internet connection!"
         exit 1
     fi
@@ -145,12 +306,14 @@ update_mcms() {
     log_info "Backup created: $backup_path"
     
     # Download new version
-    if curl -sL "$MCMS_RAW" -o "$script_path.new"; then
+    if curl -fsL "$MCMS_RAW" -o "$script_path.new"; then
         # Verify download
-        if grep -q "MCMS_VERSION" "$script_path.new"; then
+        if grep -q "MCMS_VERSION" "$script_path.new" && bash -n "$script_path.new"; then
             mv "$script_path.new" "$script_path"
             chmod +x "$script_path"
+            rm -f "$SCRIPT_DIR/.mcms-cache/latest-version"
             log_success "MCMS updated successfully!"
+            bash "$script_path" --changelog
             echo ""
             echo -e "${YELLOW}Please restart MCMS to use the new version${NC}"
             echo ""
@@ -171,74 +334,172 @@ update_mcms() {
 # Java Management
 # ─────────────────────────────────────────────────────────────────────
 
-check_java() {
-    if command -v java &> /dev/null; then
-        java -version 2>&1 | head -1 | cut -d'"' -f2 | cut -d'.' -f1
+# Major version of a java binary (default: java on PATH), or "none"
+java_major() {
+    local bin=${1:-java}
+    command -v "$bin" &>/dev/null || [ -x "$bin" ] || { echo "none"; return; }
+    local v
+    v=$("$bin" -version 2>&1 | grep -m1 -oE 'version "[^"]+"' | cut -d'"' -f2)
+    [ -z "$v" ] && { echo "none"; return; }
+    case "$v" in
+        1.*) echo "$v" | cut -d. -f2 ;;
+        *)   echo "$v" | cut -d. -f1 | cut -d- -f1 | cut -d+ -f1 ;;
+    esac
+}
+
+check_java() { java_major java; }
+
+# Every java binary we know about, one per line
+list_java_bins() {
+    {
+        command -v java 2>/dev/null
+        ls -d /usr/lib/jvm/*/bin/java 2>/dev/null
+        [ -n "$PREFIX" ] && ls -d "$PREFIX"/lib/jvm/*/bin/java "$PREFIX"/opt/openjdk*/bin/java 2>/dev/null
+        ls -d "$SCRIPT_DIR"/java/*/bin/java 2>/dev/null
+    } | awk 'NF && !seen[$0]++'
+}
+
+# Path of an installed java >= $1, preferring the exact version
+find_java_bin() {
+    local want=$1 bin major best="" best_major=999
+    while read -r bin; do
+        major=$(java_major "$bin")
+        [ "$major" = "none" ] && continue
+        [ "$major" -eq "$want" ] && { echo "$bin"; return 0; }
+        if [ "$major" -gt "$want" ] && [ "$major" -lt "$best_major" ]; then
+            best="$bin"; best_major=$major
+        fi
+    done < <(list_java_bins)
+    [ -n "$best" ] && { echo "$best"; return 0; }
+    return 1
+}
+
+# Java needed by a Minecraft version (fallback when the API doesn't say)
+java_for_mc() {
+    local v=$1 major minor patch
+    if [[ "$v" =~ ^1\.([0-9]+)(\.([0-9]+))? ]]; then
+        minor=${BASH_REMATCH[1]}; patch=${BASH_REMATCH[3]:-0}
+        if [ "$minor" -ge 21 ] || { [ "$minor" -eq 20 ] && [ "$patch" -ge 5 ]; }; then echo 21
+        elif [ "$minor" -ge 17 ]; then echo 17
+        elif [ "$minor" -ge 13 ]; then echo 11
+        else echo 8
+        fi
+    elif [[ "$v" =~ ^([0-9]+)\. ]]; then
+        # New year-based versions (26.1 and later) need Java 25
+        major=${BASH_REMATCH[1]}
+        [ "$major" -ge 26 ] && echo 25 || echo 21
     else
-        echo "none"
+        echo 25
     fi
 }
 
-install_java() {
-    local version=${1:-21}
-    log_step "Installing Java $version..."
-    
-    apt update -y &>/dev/null
-    
-    case $version in
-        21)
-            apt install -y openjdk-21-jre-headless 2>/dev/null || \
-            apt install -y openjdk-21-jdk-headless 2>/dev/null || {
-                log_warn "Java 21 unavailable, using Java 17"
-                apt install -y openjdk-17-jre-headless
-                JAVA_VERSION="17"
-            }
-            ;;
-        17)
-            apt install -y openjdk-17-jre-headless
-            ;;
-        *)
-            apt install -y openjdk-17-jre-headless
+# Java the selected server type + version needs
+required_java() {
+    local version=$1 need=""
+    case "$SERVER_TYPE" in
+        paper|folia)
+            need=$(api_get "$FILL_API/projects/$SERVER_TYPE/versions/$version" 2>/dev/null \
+                | jq -r '.version.java.version.minimum // empty' 2>/dev/null)
             ;;
     esac
-    log_success "Java installed!"
+    [[ "$need" =~ ^[0-9]+$ ]] || need=$(java_for_mc "$version")
+    echo "$need"
+}
+
+# Download Eclipse Temurin into $SCRIPT_DIR/java/<version> (glibc systems only)
+install_temurin() {
+    local version=$1 arch
+    case "$(uname -m)" in
+        aarch64|arm64) arch="aarch64" ;;
+        x86_64|amd64)  arch="x64" ;;
+        armv7l|armv8l) arch="arm" ;;
+        *) return 1 ;;
+    esac
+    local dest="$SCRIPT_DIR/java/$version"
+    local tmp="$SCRIPT_DIR/java/temurin-$version.tar.gz"
+    mkdir -p "$SCRIPT_DIR/java"
+    log_info "Downloading Eclipse Temurin $version ($arch)..."
+    local type
+    for type in jre jdk; do
+        if download_file "https://api.adoptium.net/v3/binary/latest/$version/ga/linux/$arch/$type/hotspot/normal/eclipse" "$tmp"; then
+            rm -rf "$dest"; mkdir -p "$dest"
+            tar -xzf "$tmp" -C "$dest" --strip-components=1 && rm -f "$tmp" && return 0
+        fi
+    done
+    rm -f "$tmp"
+    return 1
+}
+
+install_java() {
+    local version=${1:-25}
+    log_step "Installing Java $version..."
+
+    local have
+    if have=$(find_java_bin "$version") && [ "$(java_major "$have")" -eq "$version" ]; then
+        log_success "Java $version already installed"
+        return 0
+    fi
+
+    pkg_update
+    if [ "$IS_TERMUX" = true ]; then
+        # Termux ships its own Android builds of OpenJDK
+        spin "Installing openjdk-$version" pkg_install "openjdk-$version" || {
+            log_error "openjdk-$version is not in the Termux repos"
+            log_info "Try 'pkg search openjdk', or use proot-distro (Ubuntu) for other Java versions"
+            return 1
+        }
+    else
+        spin "Installing openjdk-$version" pkg_install "openjdk-$version-jre-headless" || \
+        spin "Installing openjdk-$version (JDK)" pkg_install "openjdk-$version-jdk-headless" || {
+            log_warn "openjdk-$version not in apt, using Eclipse Temurin instead"
+            install_temurin "$version" || { log_error "Could not install Java $version"; return 1; }
+        }
+    fi
+
+    find_java_bin "$version" &>/dev/null || { log_error "Java $version install failed"; return 1; }
+    log_success "Java $version installed!"
+}
+
+# Make sure a suitable java exists for $1 (MC version); sets JAVA_BIN/JAVA_VERSION
+ensure_java_for() {
+    local version=$1 need bin
+    need=$(required_java "$version")
+    if ! bin=$(find_java_bin "$need"); then
+        log_info "${SERVER_TYPE^} $version needs Java $need, installing..."
+        install_java "$need" || exit 1
+        bin=$(find_java_bin "$need") || exit 1
+    fi
+    JAVA_BIN="$bin"
+    JAVA_VERSION=$(java_major "$bin")
+    log_info "Using Java $JAVA_VERSION ($JAVA_BIN)"
 }
 
 select_java() {
     local current=$(check_java)
-    
-    echo ""
-    echo -e "${CYAN}Java Version:${NC}"
-    separator
-    
-    if [ "$current" = "none" ]; then
-        echo -e "  ${RED}Not installed${NC}"
-    else
-        echo -e "  Current: ${GREEN}Java $current${NC}"
-    fi
-    
-    echo ""
-    echo -e "  ${GREEN}1${NC}) Java 17 (MC 1.17-1.20.4)"
-    echo -e "  ${GREEN}2${NC}) Java 21 (MC 1.20.5+) ${YELLOW}[recommended]${NC}"
-    [ "$current" != "none" ] && echo -e "  ${GREEN}3${NC}) Keep current"
-    echo ""
-    read -p "Select [default: 2]: " choice
-    
-    case $choice in
-        1) JAVA_VERSION="17"; install_java 17 ;;
-        3) [ "$current" != "none" ] && JAVA_VERSION="$current" ;;
-        *) JAVA_VERSION="21"; install_java 21 ;;
-    esac
-}
 
-ensure_java() {
-    local current=$(check_java)
+    echo ""
+    echo -e "${CYAN}Install Java:${NC}"
+    separator
     if [ "$current" = "none" ]; then
-        log_info "No Java found, installing Java 21..."
-        install_java 21
+        echo -e "  Default java: ${RED}Not installed${NC}"
     else
-        log_info "Using Java $current"
+        echo -e "  Default java: ${GREEN}Java $current${NC}"
     fi
+    echo -e "  ${YELLOW}(MCMS also picks the right Java for your server version automatically)${NC}"
+    echo ""
+    echo -e "  ${GREEN}1${NC}) Java 25 (MC 26.1+) ${YELLOW}[recommended]${NC}"
+    echo -e "  ${GREEN}2${NC}) Java 21 (MC 1.20.5 - 1.21.11)"
+    echo -e "  ${GREEN}3${NC}) Java 17 (MC 1.17 - 1.20.4)"
+    echo -e "  ${GREEN}4${NC}) Skip"
+    echo ""
+    read -p "Select [default: 1]: " choice
+
+    case $choice in
+        2) install_java 21 ;;
+        3) install_java 17 ;;
+        4) ;;
+        *) install_java 25 ;;
+    esac
 }
 
 # ─────────────────────────────────────────────────────────────────────
@@ -246,9 +507,18 @@ ensure_java() {
 # ─────────────────────────────────────────────────────────────────────
 
 install_dependencies() {
-    log_step "Installing dependencies..."
-    apt update -y &>/dev/null
-    apt install -y wget curl jq screen unzip &>/dev/null
+    log_step "Checking dependencies"
+    local pkgs="curl jq screen unzip tar procps ca-certificates"
+    [ "$IS_TERMUX" = true ] && pkgs="curl jq screen unzip tar procps coreutils"
+    local need=false c
+    for c in curl jq screen tar free; do command -v $c &>/dev/null || need=true; done
+    if [ "$need" = true ]; then
+        pkg_update
+        spin "Installing tools ($pkgs)" pkg_install $pkgs
+    fi
+    local missing=""
+    for c in curl jq screen tar; do command -v $c &>/dev/null || missing="$missing $c"; done
+    [ -n "$missing" ] && { log_error "Missing tools:$missing"; exit 1; }
     log_success "Dependencies ready!"
 }
 
@@ -256,61 +526,65 @@ install_dependencies() {
 # Server Download Functions
 # ─────────────────────────────────────────────────────────────────────
 
-get_paper_versions() {
-    curl -sL "$PAPER_API/projects/paper" | jq -r '.versions[]' 2>/dev/null | tail -10
+# Paper & Folia come from PaperMC's Fill v3 API.
+# Versions print oldest -> newest (last line = latest), releases only;
+# pre-releases/RCs can still be typed in by hand.
+fill_versions() {
+    api_get "$FILL_API/projects/$1" | jq -r '
+        [.versions | to_entries[] | .value[]]
+        | map(select(test("^[0-9]+(\\.[0-9]+)+$")))
+        | reverse | .[]' 2>/dev/null | tail -12
 }
 
-get_paper_build() {
-    local v=$1
-    curl -sL "$PAPER_API/projects/paper/versions/$v/builds" | jq -r '.builds[-1].build' 2>/dev/null
+# Latest build id. Includes experimental (ALPHA/BETA) builds unless
+# STABLE_ONLY=true, since brand new versions often only have those.
+fill_build() {
+    local project=$1 v=$2 builds
+    builds=$(api_get "$FILL_API/projects/$project/versions/$v/builds") || return 1
+    if [ "$STABLE_ONLY" = true ]; then
+        echo "$builds" | jq -r '[.[] | select(.channel == "STABLE")][0].id // empty' 2>/dev/null
+    else
+        echo "$builds" | jq -r '.[0].id // empty' 2>/dev/null
+    fi
 }
 
-download_paper() {
-    local version=$1 build=$2
-    local file="paper-$version-$build.jar"
-    local url="$PAPER_API/projects/paper/versions/$version/builds/$build/downloads/$file"
-    
-    log_step "Downloading Paper $version (build $build)..."
-    wget -q --show-progress -O "$SERVER_DIR/server.jar" "$url" || return 1
-    log_success "Paper downloaded!"
+fill_download() {
+    local project=$1 version=$2 build=$3 info url sha channel
+    info=$(api_get "$FILL_API/projects/$project/versions/$version/builds/$build") || return 1
+    url=$(echo "$info" | jq -r '.downloads["server:default"].url // empty')
+    sha=$(echo "$info" | jq -r '.downloads["server:default"].checksums.sha256 // empty')
+    channel=$(echo "$info" | jq -r '.channel // "STABLE"')
+    [ -z "$url" ] && return 1
+
+    log_step "Downloading ${project^} $version (build $build, $channel)..."
+    [ "$channel" != "STABLE" ] && log_warn "This is an experimental $channel build - back up your world!"
+    download_file "$url" "$SERVER_DIR/server.jar" "$sha" || return 1
+    log_success "${project^} downloaded!"
 }
+
+get_paper_versions() { fill_versions paper; }
+get_paper_build()    { fill_build paper "$1"; }
+download_paper()     { fill_download paper "$1" "$2"; }
+
+get_folia_versions() { fill_versions folia; }
+get_folia_build()    { fill_build folia "$1"; }
+download_folia()     { fill_download folia "$1" "$2"; }
 
 get_purpur_versions() {
-    curl -sL "$PURPUR_API" | jq -r '.versions[]' 2>/dev/null | tail -10
+    api_get "$PURPUR_API" | jq -r '.versions[]' 2>/dev/null \
+        | grep -E '^[0-9]+(\.[0-9]+)+$' | tail -12
 }
 
 get_purpur_build() {
-    local v=$1
-    curl -sL "$PURPUR_API/$v" | jq -r '.builds.latest' 2>/dev/null
+    api_get "$PURPUR_API/$1" | jq -r '.builds.latest // empty' 2>/dev/null
 }
 
 download_purpur() {
-    local version=$1 build=$2
-    local url="$PURPUR_API/$version/$build/download"
-    
+    local version=$1 build=$2 sha
+    sha=$(api_get "$PURPUR_API/$version/$build" | jq -r '.sha256 // empty' 2>/dev/null)
     log_step "Downloading Purpur $version (build $build)..."
-    wget -q --show-progress -O "$SERVER_DIR/server.jar" "$url" || return 1
+    download_file "$PURPUR_API/$version/$build/download" "$SERVER_DIR/server.jar" "$sha" || return 1
     log_success "Purpur downloaded!"
-}
-
-# Folia - Multi-threaded Paper fork
-get_folia_versions() {
-    curl -sL "$FOLIA_API/projects/folia" | jq -r '.versions[]' 2>/dev/null | tail -10
-}
-
-get_folia_build() {
-    local v=$1
-    curl -sL "$FOLIA_API/projects/folia/versions/$v/builds" | jq -r '.builds[-1].build' 2>/dev/null
-}
-
-download_folia() {
-    local version=$1 build=$2
-    local file="folia-$version-$build.jar"
-    local url="$FOLIA_API/projects/folia/versions/$version/builds/$build/downloads/$file"
-    
-    log_step "Downloading Folia $version (build $build)..."
-    wget -q --show-progress -O "$SERVER_DIR/server.jar" "$url" || return 1
-    log_success "Folia downloaded!"
 }
 
 get_versions() {
@@ -331,13 +605,16 @@ get_build() {
 
 download_server_jar() {
     local version=$1 build=$2
+    mkdir -p "$SERVER_DIR"
+    ensure_java_for "$version"
+    echo "$JAVA_BIN" > "$SERVER_DIR/.mcms-java"
     case "$SERVER_TYPE" in
         purpur) download_purpur "$version" "$build" ;;
         folia) download_folia "$version" "$build" ;;
         *) download_paper "$version" "$build" ;;
-    esac
+    esac || { log_error "Download failed!"; exit 1; }
+    echo "$SERVER_TYPE $version $build" > "$SERVER_DIR/.mcms-server"
 }
-
 
 # ─────────────────────────────────────────────────────────────────────
 # Geyser & Floodgate (Bedrock Support)
@@ -346,7 +623,7 @@ download_server_jar() {
 download_geyser() {
     log_step "Downloading Geyser (Bedrock support)..."
     mkdir -p "$SERVER_DIR/plugins"
-    wget -q --show-progress -O "$SERVER_DIR/plugins/Geyser-Spigot.jar" "$GEYSER_API" || {
+    download_file "$GEYSER_API" "$SERVER_DIR/plugins/Geyser-Spigot.jar" || {
         log_error "Geyser download failed!"
         return 1
     }
@@ -356,7 +633,7 @@ download_geyser() {
 download_floodgate() {
     log_step "Downloading Floodgate (Bedrock auth)..."
     mkdir -p "$SERVER_DIR/plugins"
-    wget -q --show-progress -O "$SERVER_DIR/plugins/floodgate-spigot.jar" "$FLOODGATE_API" || {
+    download_file "$FLOODGATE_API" "$SERVER_DIR/plugins/floodgate-spigot.jar" || {
         log_error "Floodgate download failed!"
         return 1
     }
@@ -433,40 +710,60 @@ select_geyser() {
 # Port Forwarding - playit.gg
 # ─────────────────────────────────────────────────────────────────────
 
+PLAYIT_TOMLS='$HOME/.config/playit_gg/playit.toml $HOME/.config/playit/playit.toml /etc/playit/playit.toml /var/lib/playit/playit.toml'
+
 install_playit() {
     log_step "Installing playit.gg..."
-    
-    local arch=$(uname -m)
+
+    local base="https://github.com/playit-cloud/playit-agent/releases/latest/download"
     local playit_url=""
-    
-    case $arch in
-        aarch64) playit_url="https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-aarch64" ;;
-        armv7l)  playit_url="https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-armv7" ;;
-        x86_64)  playit_url="https://github.com/playit-cloud/playit-agent/releases/latest/download/playit-linux-amd64" ;;
-        *)       log_error "Unsupported arch: $arch"; return 1 ;;
+    case "$(uname -m)" in
+        aarch64|arm64)         playit_url="$base/playit-linux-aarch64" ;;
+        armv7l|armv8l|armhf)   playit_url="$base/playit-linux-armv7" ;;
+        x86_64|amd64)          playit_url="$base/playit-linux-amd64" ;;
+        i686|i386)             playit_url="$base/playit-linux-i686" ;;
+        *) log_error "Unsupported arch: $(uname -m)"; return 1 ;;
     esac
-    
-    wget -q --show-progress -O /usr/local/bin/playit "$playit_url"
-    chmod +x /usr/local/bin/playit
-    
+
+    local bin_dir="/usr/local/bin"
+    [ "$IS_TERMUX" = true ] && bin_dir="$PREFIX/bin"
+    download_file "$playit_url" "$SCRIPT_DIR/playit.download" || { log_error "playit download failed"; return 1; }
+    $SUDO install -m 755 "$SCRIPT_DIR/playit.download" "$bin_dir/playit" && rm -f "$SCRIPT_DIR/playit.download"
+
+    # playit is a static Linux binary: on plain Termux it can't find
+    # /etc/resolv.conf, so it runs under proot with Termux's one bound in
+    [ "$IS_TERMUX" = true ] && pkg_install proot &>/dev/null
+
     log_success "playit.gg installed!"
 }
 
 check_playit_configured() {
-    # Check if playit has been configured (has a toml config)
-    # Check multiple possible locations
-    [ -f "$HOME/.config/playit/playit.toml" ] || \
-    [ -f "/root/.config/playit/playit.toml" ] || \
-    [ -f "$HOME/.playit/playit.toml" ] || \
-    [ -f "/root/.playit/playit.toml" ] || \
-    [ -d "$HOME/.config/playit" ] || \
-    [ -d "/root/.config/playit" ]
+    local f
+    for f in $(eval echo "$PLAYIT_TOMLS"); do
+        [ -f "$f" ] && return 0
+    done
+    return 1
+}
+
+# Wrapper the other scripts use to launch playit on any setup
+create_playit_runner() {
+    mkdir -p "$SERVER_DIR"
+    cat > "$SERVER_DIR/playit-run.sh" << 'PLAYITRUN'
+#!/bin/bash
+if [ ! -f /etc/os-release ] && [ -n "$PREFIX" ] && command -v proot &>/dev/null; then
+    # Native Termux: give playit a /etc/resolv.conf
+    exec proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" playit "$@"
+fi
+exec playit "$@"
+PLAYITRUN
+    chmod +x "$SERVER_DIR/playit-run.sh"
 }
 
 setup_playit() {
     if ! command -v playit &>/dev/null; then
-        install_playit
+        install_playit || return 1
     fi
+    create_playit_runner
     
     # Ensure server directory exists
     mkdir -p "$SERVER_DIR"
@@ -512,7 +809,7 @@ echo ""
 echo "Press Ctrl+C to stop"
 echo ""
 
-playit
+"$(dirname "$0")/playit-run.sh"
 PLAYITSCRIPT
 
     chmod +x "$SERVER_DIR/start-playit.sh"
@@ -530,7 +827,7 @@ if screen -list | grep -q "\.playit"; then
 fi
 
 echo "Starting playit.gg in background..."
-screen -dmS playit playit
+screen -dmS playit ./playit-run.sh
 
 sleep 2
 
@@ -572,7 +869,7 @@ PLAYITBG
             log_info "Starting playit... Follow the instructions!"
             log_info "After setup, press Ctrl+C to continue"
             echo ""
-            playit
+            "$SERVER_DIR/playit-run.sh"
             
             # Check if configured after running
             if check_playit_configured; then
@@ -680,9 +977,17 @@ echo "  Using Aikar's optimized flags"
 echo "════════════════════════════════════════════════"
 echo ""
 
+# Java picked by MCMS for this server version
+JAVA=java
+[ -f .mcms-java ] && [ -x "$(cat .mcms-java)" ] && JAVA=$(cat .mcms-java)
+EXTRA_FLAGS=""
+JAVA_MAJOR=$("$JAVA" -version 2>&1 | grep -m1 -oE 'version "[0-9]+' | grep -oE '[0-9]+$')
+# Compact object headers save memory on Java 25+ (Paper recommends them)
+[ "${JAVA_MAJOR:-0}" -ge 25 ] 2>/dev/null && EXTRA_FLAGS="-XX:+UseCompactObjectHeaders"
+
 # Aikar's Flags - optimized for Minecraft servers
 # https://docs.papermc.io/paper/aikars-flags
-java \
+"$JAVA" $EXTRA_FLAGS \
     -Xms${XMS} \
     -Xmx${XMX} \
     -XX:+UseG1GC \
@@ -717,7 +1022,7 @@ cd "$(dirname "$0")"
 # Check if screen is installed
 if ! command -v screen &>/dev/null; then
     echo "Error: screen is not installed!"
-    echo "Install with: apt install screen"
+    echo "Install with: pkg install screen  (Termux)  or  apt install screen"
     exit 1
 fi
 
@@ -744,17 +1049,17 @@ fi
 
 # Check if playit is configured and start it
 PLAYIT_CONFIGURED=false
-if [ -d "$HOME/.config/playit" ] || [ -d "/root/.config/playit" ] || \
-   [ -f "$HOME/.config/playit/playit.toml" ] || [ -f "/root/.config/playit/playit.toml" ]; then
-    PLAYIT_CONFIGURED=true
-fi
+for f in "$HOME/.config/playit_gg/playit.toml" "$HOME/.config/playit/playit.toml" \
+         /etc/playit/playit.toml /var/lib/playit/playit.toml; do
+    [ -f "$f" ] && PLAYIT_CONFIGURED=true
+done
 
-if [ "$PLAYIT_CONFIGURED" = true ] && command -v playit &>/dev/null; then
+if [ "$PLAYIT_CONFIGURED" = true ] && [ -x ./playit-run.sh ] && command -v playit &>/dev/null; then
     if screen -list | grep -q "\.playit"; then
         echo "playit already running! (screen: playit)"
     else
         echo "Starting playit.gg tunnel..."
-        screen -dmS playit playit
+        screen -dmS playit ./playit-run.sh
         sleep 2
         
         if screen -list | grep -q "\.playit"; then
@@ -830,13 +1135,14 @@ select_version() {
     echo -e "${CYAN}Version Selection Method:${NC}"
     separator
     echo -e "  ${GREEN}1${NC}) Select from list ${YELLOW}[recommended]${NC}"
-    echo -e "  ${GREEN}2${NC}) Enter version manually (e.g., 1.20.4)"
+    echo -e "  ${GREEN}2${NC}) Enter version manually (e.g., 1.21.11, 26.4.1, 26.4-rc-2)"
+    echo -e "  ${GREEN}3${NC}) Select from list, stable builds only (no experimental)"
     echo ""
     read -p "Select [default: 1]: " method
     
     if [ "$method" = "2" ]; then
         echo ""
-        read -p "Enter Minecraft version (e.g., 1.20.4, 1.19.4): " manual_version
+        read -p "Enter Minecraft version (e.g., 1.21.11, 26.4.1): " manual_version
         if [ -n "$manual_version" ]; then
             SELECTED_VERSION="$manual_version"
             log_info "Using version: $SELECTED_VERSION"
@@ -844,6 +1150,7 @@ select_version() {
         fi
     fi
     
+    [ "$method" = "3" ] && STABLE_ONLY=true
     log_info "Fetching ${SERVER_TYPE^} versions..."
     
     local versions_list=$(get_versions)
@@ -1006,81 +1313,45 @@ select_difficulty() {
 # ─────────────────────────────────────────────────────────────────────
 
 show_completion() {
-    # Change to server directory
     cd "$SERVER_DIR"
-    
-    # Determine online mode display
-    local online_str="OFF (cracked)"
-    [ "$ONLINE_MODE" = true ] && online_str="ON (premium)"
-    
-    # Determine RAM display
-    local ram_str="Auto"
-    [ "$RAM_SETTING" != "auto" ] && ram_str="$RAM_SETTING"
-    
+    local online_str="off (cracked)"
+    [ "$ONLINE_MODE" = true ] && online_str="on (premium)"
+    local ram_str="auto"
+    [ "$RAM_SETTING" != "auto" ] && [ -n "$RAM_SETTING" ] && ram_str="$RAM_SETTING"
+    local ip; ip=$(lan_ip)
+
     echo ""
-    echo -e "${GREEN}${BOLD}═══════════════════════════════════════════════════════${NC}"
-    echo -e "${GREEN}${BOLD}                  Setup Complete!${NC}"
-    echo -e "${GREEN}${BOLD}═══════════════════════════════════════════════════════${NC}"
-    echo ""
-    echo -e "${CYAN}Server Info:${NC}"
-    echo -e "  Type:       ${GREEN}${SERVER_TYPE^}${NC}"
-    echo -e "  Version:    ${GREEN}$SELECTED_VERSION${NC}"
-    echo -e "  RAM:        ${GREEN}$ram_str${NC}"
-    echo -e "  Gamemode:   ${GREEN}$GAMEMODE${NC}"
-    echo -e "  Difficulty: ${GREEN}$DIFFICULTY${NC}"
-    echo -e "  World:      ${GREEN}$WORLD_TYPE${NC}"
-    echo -e "  Online:     ${GREEN}$online_str${NC}"
-    echo -e "  Location:   ${GREEN}$SERVER_DIR${NC}"
-    
-    if [ "$ENABLE_GEYSER" = true ]; then
-        echo ""
-        echo -e "${CYAN}Bedrock Support:${NC} ${GREEN}Enabled${NC}"
-        echo -e "  Java Port:    ${GREEN}$JAVA_PORT${NC}"
-        echo -e "  Bedrock Port: ${GREEN}$BEDROCK_PORT${NC}"
-    fi
-    
+    echo -e "  ${GREEN}${BOLD}✓ Server ready!${NC}"
+    section "Server"
+    status_row "Software" "${GREEN}${SERVER_TYPE^} $SELECTED_VERSION${NC}"
+    status_row "Java" "${GREEN}$JAVA_VERSION${NC}"
+    status_row "RAM" "$ram_str"
+    status_row "World" "$WORLD_TYPE · $GAMEMODE · $DIFFICULTY"
+    status_row "Online" "$online_str"
+    status_row "Folder" "$SERVER_DIR"
+
+    section "Connect"
+    status_row "This phone" "${GREEN}localhost:$JAVA_PORT${NC}"
+    [ -n "$ip" ] && status_row "Same WiFi" "${GREEN}$ip:$JAVA_PORT${NC}"
+    [ "$ENABLE_GEYSER" = true ] && status_row "Bedrock" "${GREEN}${ip:-localhost}  port $BEDROCK_PORT${NC}"
     if [ "$ENABLE_PLAYIT" = true ]; then
-        echo ""
-        echo -e "${CYAN}Port Forwarding:${NC} ${GREEN}playit.gg${NC}"
         if check_playit_configured; then
-            echo -e "  Status: ${GREEN}Configured ✓${NC}"
-            echo -e "  ${GREEN}playit will auto-start with ./start-background.sh${NC}"
+            status_row "Internet" "${GREEN}your playit.gg address${NC} ${DIM}(playit.gg dashboard)${NC}"
         else
-            echo -e "  Status: ${YELLOW}Not configured yet${NC}"
-            echo -e "  Run ${GREEN}./start-playit.sh${NC} to setup"
+            status_row "Internet" "${YELLOW}run ./start-playit.sh once to link playit${NC}"
         fi
     fi
-    
-    echo ""
-    echo -e "${CYAN}To start the server:${NC}"
-    echo ""
-    echo -e "  ${YELLOW}cd $SERVER_DIR${NC}"
-    
-    if [ "$ENABLE_PLAYIT" = true ] && check_playit_configured; then
-        echo -e "  ${YELLOW}./start-playit-background.sh${NC}  ${GREEN}# Start playit tunnel${NC}"
+
+    section "Run it"
+    echo -e "  ${GREEN}./mcms.sh${NC}            menu: start, stop, console, backup"
+    echo -e "  ${GREEN}./mcms.sh -b${NC}         start in background ${DIM}(+ playit)${NC}"
+    echo -e "  ${GREEN}./mcms.sh -c${NC}         console ${DIM}(Ctrl+A then D to leave)${NC}"
+    echo -e "  ${GREEN}./mcms.sh -x${NC}         stop safely"
+    echo -e "  ${DIM}or inside $SERVER_DIR: ./start.sh${NC}"
+    if [ "$IS_TERMUX" = true ] || [ -d /data/data/com.termux ]; then
+        echo ""
+        echo -e "  ${YELLOW}Tip:${NC} run ${GREEN}termux-wake-lock${NC} in Termux so Android doesn't kill the server"
     fi
-    
-    echo -e "  ${YELLOW}./start.sh${NC}                    ${GREEN}# Start server${NC}"
-    
-    echo ""
-    echo -e "${CYAN}Or use background mode:${NC}"
-    echo -e "  ${YELLOW}./start-background.sh${NC}         ${GREEN}# Starts both server & playit${NC}"
-    
-    echo ""
-    echo -e "${CYAN}Screen commands:${NC}"
-    echo -e "  ${GREEN}screen -r minecraft${NC}  - Attach to server"
-    [ "$ENABLE_PLAYIT" = true ] && echo -e "  ${GREEN}screen -r playit${NC}     - Attach to playit"
-    echo -e "  ${GREEN}Ctrl+A then D${NC}        - Detach from screen"
-    echo -e "  ${GREEN}screen -ls${NC}           - List screens"
-    
-    echo ""
-    echo -e "${CYAN}Connect:${NC}"
-    echo -e "  LAN:     ${GREEN}localhost:$JAVA_PORT${NC}"
-    [ "$ENABLE_GEYSER" = true ] && echo -e "  Bedrock: ${GREEN}localhost:$BEDROCK_PORT${NC}"
-    if [ "$ENABLE_PLAYIT" = true ]; then
-        echo -e "  Remote:  ${YELLOW}Check playit.gg dashboard for public IP${NC}"
-    fi
-    echo ""
 }
 
 quick_setup() {
@@ -1089,7 +1360,6 @@ quick_setup() {
     separator
     
     check_internet
-    ensure_java
     
     # Set defaults
     SERVER_TYPE="paper"
@@ -1108,7 +1378,7 @@ quick_setup() {
     log_info "Version: $SELECTED_VERSION"
     
     local build=$(get_build "$SELECTED_VERSION")
-    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "Failed to get build"; exit 1; }
+    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "No build found for $SELECTED_VERSION${STABLE_ONLY:+ (no stable build yet, try without stable-only)}"; exit 1; }
     log_info "Build: $build"
     
     setup_server_files
@@ -1125,7 +1395,6 @@ custom_setup() {
     separator
     
     check_internet
-    select_java
     select_server_type
     select_version
     select_ram
@@ -1141,7 +1410,7 @@ custom_setup() {
     separator
     
     local build=$(get_build "$SELECTED_VERSION")
-    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "Failed to get build"; exit 1; }
+    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "No build found for $SELECTED_VERSION${STABLE_ONLY:+ (no stable build yet, try without stable-only)}"; exit 1; }
     
     setup_server_files
     download_server_jar "$SELECTED_VERSION" "$build"
@@ -1187,10 +1456,10 @@ update_server() {
     select_version
     
     local build=$(get_build "$SELECTED_VERSION")
-    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "Failed to get build"; exit 1; }
+    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "No build found for $SELECTED_VERSION${STABLE_ONLY:+ (no stable build yet, try without stable-only)}"; exit 1; }
     
     # Backup
-    [ -f "$SERVER_DIR/server.jar" ] && mv "$SERVER_DIR/server.jar" "$SERVER_DIR/server.jar.backup"
+    [ -f "$SERVER_DIR/server.jar" ] && cp "$SERVER_DIR/server.jar" "$SERVER_DIR/server.jar.backup"
     
     download_server_jar "$SELECTED_VERSION" "$build"
     log_success "Updated to ${SERVER_TYPE^} $SELECTED_VERSION (build $build)"
@@ -1235,52 +1504,118 @@ setup_tunnels() {
     fi
 }
 
+lan_ip() {
+    local ip
+    ip=$(ip -4 -o addr show 2>/dev/null | awk '$2 != "lo" {print $4}' | cut -d/ -f1 | head -1)
+    [ -z "$ip" ] && ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    [ -z "$ip" ] && ip=$(ifconfig 2>/dev/null | awk '/inet / && $2 != "127.0.0.1" {print $2; exit}')
+    echo "$ip"
+}
+
+is_running() { command -v screen &>/dev/null && screen -list 2>/dev/null | grep -q "\.$1[[:space:]]"; }
+
+status_row() { printf "  ${DIM}%-10s${NC} %b\n" "$1" "$2"; }
+
 show_status() {
-    print_banner
-    
-    local java_ver=$(check_java)
-    
-    echo -e "${CYAN}System Status:${NC}"
-    separator
-    
-    if [ "$java_ver" = "none" ]; then
-        echo -e "  Java:     ${RED}Not installed${NC}"
-    else
-        echo -e "  Java:     ${GREEN}Version $java_ver${NC}"
-    fi
-    
-    if [ -d "$SERVER_DIR" ]; then
-        echo -e "  Server:   ${GREEN}Installed${NC}"
-        echo -e "  Location: ${GREEN}$SERVER_DIR${NC}"
-        
-        [ -f "$SERVER_DIR/plugins/Geyser-Spigot.jar" ] && echo -e "  Geyser:   ${GREEN}Installed${NC}" || echo -e "  Geyser:   ${YELLOW}Not installed${NC}"
-        [ -f "$SERVER_DIR/plugins/floodgate-spigot.jar" ] && echo -e "  Floodgate:${GREEN}Installed${NC}" || echo -e "  Floodgate:${YELLOW}Not installed${NC}"
-    else
-        echo -e "  Server:   ${RED}Not installed${NC}"
-    fi
-    
-    if command -v playit &>/dev/null; then
-        if check_playit_configured; then
-            echo -e "  playit:   ${GREEN}Configured ✓${NC}"
+    local java_ver
+    java_ver=$(check_java)
+
+    section "Status"
+    if [ -f "$SERVER_DIR/server.jar" ]; then
+        local info="installed"
+        [ -f "$SERVER_DIR/.mcms-server" ] && info=$(awk '{printf "%s %s (build %s)", toupper(substr($1,1,1)) substr($1,2), $2, $3}' "$SERVER_DIR/.mcms-server")
+        status_row "Server" "${GREEN}$info${NC}"
+        if is_running minecraft; then
+            local ip; ip=$(lan_ip)
+            status_row "State" "${GREEN}● running${NC}${ip:+  ${DIM}LAN: $ip:$JAVA_PORT${NC}}"
         else
-            echo -e "  playit:   ${YELLOW}Installed (not configured)${NC}"
+            status_row "State" "${DIM}○ stopped${NC}"
+        fi
+        local java_used=""
+        [ -f "$SERVER_DIR/.mcms-java" ] && java_used=$(java_major "$(cat "$SERVER_DIR/.mcms-java")")
+        status_row "Java" "${GREEN}${java_used:-$java_ver}${NC}"
+        local extras=""
+        [ -f "$SERVER_DIR/plugins/Geyser-Spigot.jar" ] && extras="Geyser "
+        [ -f "$SERVER_DIR/plugins/floodgate-spigot.jar" ] && extras="${extras}Floodgate "
+        status_row "Bedrock" "$([ -n "$extras" ] && echo "${GREEN}$extras${NC}" || echo "${DIM}off${NC}")"
+    else
+        status_row "Server" "${YELLOW}not installed${NC} ${DIM}- start with Quick Setup${NC}"
+        status_row "Java" "$([ "$java_ver" = none ] && echo "${DIM}not installed${NC}" || echo "${GREEN}$java_ver${NC}")"
+    fi
+    if command -v playit &>/dev/null; then
+        if is_running playit; then status_row "playit" "${GREEN}● running${NC}"
+        elif check_playit_configured; then status_row "playit" "${GREEN}configured${NC}"
+        else status_row "playit" "${YELLOW}installed, not set up${NC}"
         fi
     else
-        echo -e "  playit:   ${YELLOW}Not installed${NC}"
+        status_row "playit" "${DIM}not installed${NC}"
     fi
-    
-    # Show running screens
-    if command -v screen &>/dev/null; then
-        local screens=$(screen -list 2>/dev/null | grep -E "\.(minecraft|playit)" | wc -l)
-        if [ "$screens" -gt 0 ]; then
-            echo ""
-            echo -e "${CYAN}Running:${NC}"
-            screen -list 2>/dev/null | grep "\.minecraft" && echo -e "  Server:   ${GREEN}Running${NC}"
-            screen -list 2>/dev/null | grep "\.playit" && echo -e "  playit:   ${GREEN}Running${NC}"
-        fi
+}
+
+server_installed() {
+    [ -f "$SERVER_DIR/start.sh" ] || { log_error "No server yet - run Quick Setup first"; return 1; }
+}
+
+start_background() {
+    server_installed || return 1
+    command -v termux-wake-lock &>/dev/null && termux-wake-lock
+    (cd "$SERVER_DIR" && ./start-background.sh)
+}
+
+open_console() {
+    server_installed || return 1
+    if is_running minecraft; then
+        echo -e "  ${DIM}Detach (leave it running) with Ctrl+A then D${NC}"
+        sleep 1
+        screen -r minecraft
+    else
+        log_warn "Server is not running in the background"
     fi
-    
-    echo ""
+}
+
+stop_server() {
+    if ! is_running minecraft; then
+        log_info "Server is not running"
+    else
+        log_step "Stopping server"
+        screen -S minecraft -p 0 -X stuff "stop$(printf '\r')"
+        local i
+        for i in $(seq 1 60); do
+            is_running minecraft || break
+            # the screen keeps a shell open after the server exits
+            pgrep -f "server.jar" &>/dev/null || { screen -S minecraft -X quit; break; }
+            sleep 1
+        done
+        is_running minecraft && log_warn "Still shutting down, check with: screen -r minecraft" || log_success "Server stopped (world saved)"
+    fi
+    if is_running playit; then
+        screen -S playit -X quit && log_success "playit stopped"
+    fi
+}
+
+backup_world() {
+    server_installed || return 1
+    log_step "Backing up server"
+    if is_running minecraft; then
+        screen -S minecraft -p 0 -X stuff "save-all flush$(printf '\r')"
+        sleep 3
+    fi
+    local dest="$SERVER_DIR/backups/backup-$(date +%Y-%m-%d_%H-%M).tar.gz"
+    mkdir -p "$SERVER_DIR/backups"
+    spin "Compressing worlds, plugins and configs" tar -czf "$dest" -C "$SERVER_DIR" \
+        --exclude=./backups --exclude=./cache --exclude=./libraries --exclude=./versions \
+        --exclude=./logs --exclude='./*.jar' --exclude='./*.backup' . || { rm -f "$dest"; return 1; }
+    log_success "Saved $(du -h "$dest" | cut -f1) → $dest"
+    # keep the 5 newest
+    ls -1t "$SERVER_DIR"/backups/backup-*.tar.gz 2>/dev/null | tail -n +6 | xargs -r rm -f
+}
+
+do_mcms_update() {
+    check_internet
+    if check_mcms_update; then
+        read -rp "  Update now? (Y/n): " do_update
+        [[ "${do_update:-y}" =~ ^[Yy]$ ]] && update_mcms
+    fi
 }
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1288,60 +1623,64 @@ show_status() {
 # ─────────────────────────────────────────────────────────────────────
 
 main_menu() {
-    print_banner
-    show_status
-    
-    echo -e "${CYAN}Options:${NC}"
-    separator
-    echo -e "  ${GREEN}1${NC}) Quick Setup (Paper, latest, LAN only)"
-    echo -e "  ${GREEN}2${NC}) Custom Setup (choose everything)"
-    echo -e "  ${GREEN}3${NC}) Add Geyser + Floodgate"
-    echo -e "  ${GREEN}4${NC}) Setup playit.gg (remote access)"
-    echo -e "  ${GREEN}5${NC}) Install/Change Java"
-    echo -e "  ${GREEN}6${NC}) Update Server JAR"
-    echo -e "  ${GREEN}7${NC}) Start Server"
-    echo -e "  ${GREEN}8${NC}) Check for MCMS Updates"
-    echo -e "  ${GREEN}9${NC}) Uninstall"
-    echo -e "  ${GREEN}0${NC}) Exit"
-    echo ""
-    read -p "Select: " choice
-    
-    case $choice in
-        1) check_environment; install_dependencies; quick_setup ;;
-        2) check_environment; install_dependencies; custom_setup ;;
-        3) check_environment; add_geyser ;;
-        4) check_environment; install_dependencies; setup_tunnels ;;
-        5) check_environment; apt update -y; select_java; main_menu ;;
-        6) check_environment; update_server ;;
-        7)
-            if [ -f "$SERVER_DIR/start.sh" ]; then
-                cd "$SERVER_DIR" && ./start.sh
-            else
-                log_error "Server not installed!"
-                sleep 2
-                main_menu
-            fi
-            ;;
-        8)
-            check_internet
-            if check_mcms_update; then
-                read -p "Update now? (y/n) [default: y]: " do_update
-                do_update=${do_update:-y}
-                [[ "$do_update" =~ ^[Yy]$ ]] && update_mcms
-            fi
-            sleep 2
-            main_menu
-            ;;
-        9)
-            echo ""
-            read -p "Delete ALL server data? (type 'yes'): " confirm
-            [ "$confirm" = "yes" ] && { rm -rf "$SERVER_DIR"; log_success "Uninstalled"; } || log_info "Cancelled"
-            sleep 2
-            main_menu
-            ;;
-        0) echo "Goodbye!"; exit 0 ;;
-        *) main_menu ;;
-    esac
+    while true; do
+        print_banner
+        show_status
+
+        section "Setup"
+        menu_item 1 "Quick Setup" "Paper, latest version, defaults"
+        menu_item 2 "Custom Setup" "pick software, version, world..."
+        menu_item 3 "Add Bedrock support" "Geyser + Floodgate"
+        menu_item 4 "Play with friends online" "playit.gg tunnel"
+
+        section "Server"
+        if is_running minecraft; then
+            menu_item c "Open console" "Ctrl+A, D to leave"
+            menu_item x "Stop server" ""
+        else
+            menu_item s "Start (this screen)" ""
+            menu_item b "Start in background" "keeps running"
+        fi
+        menu_item v "Change version / update" ""
+        menu_item k "Back up worlds" "keeps last 5"
+
+        section "More"
+        menu_item j "Install Java" ""
+        menu_item u "Update MCMS" ""
+        menu_item n "What's new" ""
+        menu_item r "Remove server" ""
+        menu_item q "Quit" ""
+        echo ""
+        read -rp "  Select › " choice
+
+        case ${choice,,} in
+            1) check_environment; install_dependencies; quick_setup; pause ;;
+            2) check_environment; install_dependencies; custom_setup; pause ;;
+            3) check_environment; install_dependencies; add_geyser; pause ;;
+            4) check_environment; install_dependencies; setup_tunnels; pause ;;
+            j|5) check_environment; select_java; pause ;;
+            v|6) check_environment; install_dependencies; update_server; pause ;;
+            s|7) server_installed && (cd "$SERVER_DIR" && ./start.sh); pause ;;
+            b) start_background; pause ;;
+            c) open_console ;;
+            x) stop_server; pause ;;
+            k) backup_world; pause ;;
+            u|8) do_mcms_update; pause ;;
+            n) show_changelog; pause ;;
+            r|9)
+                echo ""
+                read -rp "  Delete ALL server data in $SERVER_DIR? (type 'yes'): " confirm_del
+                if [ "$confirm_del" = "yes" ]; then
+                    stop_server &>/dev/null
+                    rm -rf "$SERVER_DIR"; log_success "Uninstalled"
+                else
+                    log_info "Cancelled"
+                fi
+                pause
+                ;;
+            0|q) echo -e "\n  ${GREEN}Bye!${NC}\n"; exit 0 ;;
+        esac
+    done
 }
 
 # ─────────────────────────────────────────────────────────────────────
@@ -1360,10 +1699,14 @@ show_help() {
     echo "  --folia, -f        Quick setup with Folia"
     echo "  --geyser, -g       Add Geyser + Floodgate"
     echo "  --playit           Setup playit.gg tunneling"
-    echo "  --java [17|21]     Install Java version"
+    echo "  --java [17|21|25]  Install Java version"
     echo "  --start, -s        Start server"
     echo "  --background, -b   Start in background"
+    echo "  --stop, -x         Stop server (and playit)"
+    echo "  --console, -c      Open the server console"
+    echo "  --backup, -k       Back up worlds/plugins/configs"
     echo "  --status           Show status"
+    echo "  --changelog        What's new"
     echo "  --update           Check for MCMS updates"
     echo "  --help, -h         Show this help"
     echo ""
@@ -1376,7 +1719,6 @@ quick_purpur() {
     separator
     
     check_internet
-    ensure_java
     
     # Set defaults
     SERVER_TYPE="purpur"
@@ -1393,10 +1735,10 @@ quick_purpur() {
     [ -z "$SELECTED_VERSION" ] && { log_error "Failed to get version"; exit 1; }
     
     local build=$(get_purpur_build "$SELECTED_VERSION")
-    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "Failed to get build"; exit 1; }
+    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "No build found for $SELECTED_VERSION${STABLE_ONLY:+ (no stable build yet, try without stable-only)}"; exit 1; }
     
     setup_server_files
-    download_purpur "$SELECTED_VERSION" "$build"
+    download_server_jar "$SELECTED_VERSION" "$build"
     create_start_script
     optimize_mobile
     
@@ -1412,7 +1754,6 @@ quick_folia() {
     echo ""
     
     check_internet
-    ensure_java
     
     # Set defaults
     SERVER_TYPE="folia"
@@ -1429,10 +1770,10 @@ quick_folia() {
     [ -z "$SELECTED_VERSION" ] && { log_error "Failed to get version"; exit 1; }
     
     local build=$(get_folia_build "$SELECTED_VERSION")
-    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "Failed to get build"; exit 1; }
+    [ -z "$build" ] || [ "$build" = "null" ] && { log_error "No build found for $SELECTED_VERSION${STABLE_ONLY:+ (no stable build yet, try without stable-only)}"; exit 1; }
     
     setup_server_files
-    download_folia "$SELECTED_VERSION" "$build"
+    download_server_jar "$SELECTED_VERSION" "$build"
     create_start_script
     optimize_mobile
     
@@ -1471,8 +1812,7 @@ case "$1" in
         ;;
     --java)
         check_environment
-        apt update -y &>/dev/null
-        [ -n "$2" ] && install_java "$2" || select_java
+        if [ -n "$2" ]; then install_java "$2"; else select_java; fi
         ;;
     --start|-s)
         [ -f "$SERVER_DIR/start.sh" ] && { cd "$SERVER_DIR"; ./start.sh; } || log_error "Server not installed!"
@@ -1482,14 +1822,23 @@ case "$1" in
         ;;
     --status)
         show_status
+        echo ""
         ;;
-    --update)
-        check_internet
-        if check_mcms_update; then
-            read -p "Update now? (y/n) [default: y]: " do_update
-            do_update=${do_update:-y}
-            [[ "$do_update" =~ ^[Yy]$ ]] && update_mcms
-        fi
+    --stop|-x)
+        stop_server
+        ;;
+    --console|-c)
+        open_console
+        ;;
+    --backup|-k)
+        backup_world
+        ;;
+    --changelog|--whats-new)
+        show_changelog
+        echo ""
+        ;;
+    --update|-u)
+        do_mcms_update
         ;;
     --version|-v)
         echo "MCMS v$MCMS_VERSION"

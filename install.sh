@@ -1,103 +1,111 @@
 #!/data/data/com.termux/files/usr/bin/bash
-
-# ═══════════════════════════════════════════════════════════════════
-# Termux Proot Distro Installer
-# https://github.com/mukulx/MCMS
+# MCMS installer for Termux - https://github.com/mukulx/MCMS
 #
-# Install: curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/install.sh -o install.sh && bash install.sh
-# ═══════════════════════════════════════════════════════════════════
+#   curl -sL https://raw.githubusercontent.com/mukulx/MCMS/main/install.sh -o install.sh && bash install.sh
 
-# Colors
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-CYAN='\033[0;36m'
-BOLD='\033[1m'
-NC='\033[0m'
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
+BOLD='\033[1m'; DIM='\033[2m'; NC='\033[0m'
 
-DISTRO=""
+MCMS_RAW="https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh"
+LOG="$HOME/.mcms-install.log"
+: > "$LOG"
+
+ok()   { echo -e "  ${GREEN}✓${NC} $1"; }
+fail() { echo -e "  ${RED}✗${NC} $1"; echo -e "  ${DIM}Details: $LOG${NC}"; exit 1; }
+step() { echo -e "\n${CYAN}${BOLD}[$1/3]${NC} ${BOLD}$2${NC}"; }
+
+# spin "message" command... - quiet command with a spinner, output to $LOG
+spin() {
+    local msg=$1; shift
+    "$@" >>"$LOG" 2>&1 &
+    local pid=$! i=0 frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'
+    while kill -0 "$pid" 2>/dev/null; do
+        printf "\r  ${CYAN}%s${NC} %s" "${frames:i++%${#frames}:1}" "$msg"
+        sleep 0.1
+    done
+    wait "$pid"; local rc=$?
+    if [ $rc -eq 0 ]; then printf "\r  ${GREEN}✓${NC} %s\033[K\n" "$msg"
+    else printf "\r  ${RED}✗${NC} %s\033[K\n" "$msg"; fi
+    return $rc
+}
 
 clear
-echo -e "${CYAN}${BOLD}"
-echo "╔═══════════════════════════════════════════════════════════╗"
-echo "║            Termux Proot Distro Installer                  ║"
-echo "╚═══════════════════════════════════════════════════════════╝"
-echo -e "${NC}"
-echo ""
+echo -e "${GREEN}${BOLD}"
+echo "   ███╗   ███╗ ██████╗███╗   ███╗███████╗"
+echo "   ████╗ ████║██╔════╝████╗ ████║██╔════╝"
+echo "   ██╔████╔██║██║     ██╔████╔██║███████╗"
+echo "   ██║╚██╔╝██║██║     ██║╚██╔╝██║╚════██║"
+echo "   ██║ ╚═╝ ██║╚██████╗██║ ╚═╝ ██║███████║"
+echo "   ╚═╝     ╚═╝ ╚═════╝╚═╝     ╚═╝╚══════╝"
+echo -e "${NC}${DIM}   Minecraft Mobile Server · Termux installer${NC}"
 
-# Check if running in Termux
-if [ ! -d "/data/data/com.termux" ]; then
-    echo -e "${RED}[ERROR]${NC} This installer is for Termux on Android!"
-    echo "Download Termux from F-Droid: https://f-droid.org/packages/com.termux/"
+if [ ! -d "/data/data/com.termux" ] || [ -z "$PREFIX" ]; then
+    echo ""
+    echo -e "  ${RED}✗${NC} This installer is for Termux on Android."
+    echo -e "    Get Termux from F-Droid: ${CYAN}https://f-droid.org/packages/com.termux/${NC}"
+    echo -e "    On normal Linux, just download and run ${CYAN}mcms.sh${NC}."
     exit 1
 fi
 
-# Step 1: Update Termux
-echo -e "${CYAN}[1/3]${NC} Updating Termux..."
-echo ""
-# Auto-answer Y to all prompts during update
-yes | pkg update
-yes | pkg upgrade
-echo ""
-echo -e "${GREEN}[OK]${NC} Termux updated"
-echo ""
+# Step 1: update Termux (quietly, with -o to keep existing config files)
+step 1 "Updating Termux"
+spin "Updating packages (can take a few minutes)" bash -c \
+    'yes | pkg upgrade -y -o Dpkg::Options::=--force-confold' || \
+    echo -e "  ${YELLOW}!${NC} Update had problems, continuing ${DIM}(try 'termux-change-repo' if downloads fail)${NC}"
+spin "Installing curl" pkg install -y curl || fail "Could not install curl"
 
-# Step 2: Install proot-distro
-echo -e "${CYAN}[2/3]${NC} Installing proot-distro..."
+# Step 2: choose environment
+step 2 "Where should the server run?"
 echo ""
-pkg install -y proot-distro curl
+echo -e "  ${GREEN}${BOLD}1${NC}  Termux directly      ${DIM}fastest, smallest${NC}  ${YELLOW}[recommended]${NC}"
+echo -e "  ${GREEN}${BOLD}2${NC}  Ubuntu (proot)       ${DIM}full Linux, slower${NC}"
+echo -e "  ${GREEN}${BOLD}3${NC}  Debian (proot)       ${DIM}full Linux, slower${NC}"
 echo ""
-echo -e "${GREEN}[OK]${NC} proot-distro installed"
-echo ""
-
-# Step 3: Select distro - read from /dev/tty to handle piped input
-echo -e "${CYAN}[3/3]${NC} Select Linux Distribution:"
-echo ""
-echo -e "  ${GREEN}1${NC}) Ubuntu - Compatible ${YELLOW}[recommended]${NC}"
-echo -e "  ${GREEN}2${NC}) Debian - Stable"
-echo ""
-
-# Read from terminal directly
-read -p "Select [1-2]: " distro_choice </dev/tty
-
-case $distro_choice in
-    1) DISTRO="ubuntu" ;;
-    2) DISTRO="debian" ;;
-    *)
-        echo ""
-        echo -e "${RED}Invalid choice. Please run again and select 1 or 2${NC}"
-        exit 1
-        ;;
+read -rp "  Select [1]: " choice </dev/tty
+case $choice in
+    2) DISTRO="ubuntu" ;;
+    3) DISTRO="debian" ;;
+    *) DISTRO="" ;;
 esac
 
-echo ""
-echo -e "${GREEN}Selected: ${DISTRO}${NC}"
-echo ""
-
-# Install distro
-if proot-distro list 2>/dev/null | grep -q "$DISTRO"; then
-    echo -e "${YELLOW}${DISTRO} is already installed${NC}"
-else
-    echo "Installing ${DISTRO}..."
+# Step 3: install
+if [ -z "$DISTRO" ]; then
+    step 3 "Installing MCMS"
+    mkdir -p "$HOME/mcms"
+    spin "Downloading mcms.sh" curl -fsSL "$MCMS_RAW" -o "$HOME/mcms/mcms.sh" || fail "Download failed"
+    chmod +x "$HOME/mcms/mcms.sh"
+    # 'mcms' command from anywhere
+    printf '#!%s/bin/bash\ncd "$HOME/mcms" && exec ./mcms.sh "$@"\n' "$PREFIX" > "$PREFIX/bin/mcms"
+    chmod +x "$PREFIX/bin/mcms"
+    ok "Installed to ~/mcms"
     echo ""
-    proot-distro install $DISTRO || {
-        echo -e "${RED}[ERROR]${NC} Failed to install ${DISTRO}"
-        exit 1
-    }
+    echo -e "  ${GREEN}${BOLD}All done!${NC} Next time just type ${CYAN}${BOLD}mcms${NC}"
+    echo ""
+    sleep 1
+    cd "$HOME/mcms" && exec ./mcms.sh </dev/tty
 fi
 
-echo ""
-echo -e "${GREEN}════════════════════════════════════════════════${NC}"
-echo -e "${GREEN}  Installation Complete!${NC}"
-echo -e "${GREEN}════════════════════════════════════════════════${NC}"
-echo ""
-echo -e "  Distro: ${CYAN}${DISTRO}${NC}"
-echo ""
-echo -e "  ${YELLOW}To login later:${NC}"
-echo -e "  ${CYAN}proot-distro login ${DISTRO}${NC}"
-echo ""
-echo -e "  ${YELLOW}Logging in now...${NC}"
-echo ""
+step 3 "Installing ${DISTRO^}"
+spin "Installing proot-distro" pkg install -y proot-distro || fail "Could not install proot-distro"
+if [ -d "$PREFIX/var/lib/proot-distro/installed-rootfs/$DISTRO" ]; then
+    ok "${DISTRO^} already installed"
+else
+    spin "Downloading ${DISTRO^} (a few hundred MB)" proot-distro install "$DISTRO" || fail "Could not install $DISTRO"
+fi
 
-# Login to distro
-proot-distro login $DISTRO
+spin "Setting up MCMS inside ${DISTRO^}" proot-distro login "$DISTRO" -- bash -c "
+    apt-get update -y && apt-get install -y curl ca-certificates &&
+    mkdir -p ~/mcms && curl -fsSL '$MCMS_RAW' -o ~/mcms/mcms.sh && chmod +x ~/mcms/mcms.sh
+" || fail "Could not download mcms.sh inside $DISTRO"
+
+# 'mcms' command in Termux that logs into the distro and opens MCMS
+printf '#!%s/bin/bash\nexec proot-distro login %s -- bash -c '"'"'cd ~/mcms && ./mcms.sh "$@"'"'"' mcms "$@"\n' \
+    "$PREFIX" "$DISTRO" > "$PREFIX/bin/mcms"
+chmod +x "$PREFIX/bin/mcms"
+ok "Installed"
+
+echo ""
+echo -e "  ${GREEN}${BOLD}All done!${NC} Next time just type ${CYAN}${BOLD}mcms${NC} in Termux"
+echo ""
+sleep 1
+exec "$PREFIX/bin/mcms" </dev/tty
