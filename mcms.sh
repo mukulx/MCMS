@@ -12,7 +12,7 @@
 set -e
 
 # Version
-MCMS_VERSION="2.0.0"
+MCMS_VERSION="2.0.1"
 MCMS_REPO="https://github.com/mukulx/MCMS"
 MCMS_RAW="https://raw.githubusercontent.com/mukulx/MCMS/main/mcms.sh"
 
@@ -153,6 +153,9 @@ cached_latest_version() {
 
 show_changelog() {
     section "What's new in MCMS"
+    echo -e "  ${GREEN}${BOLD}v2.0.1${NC}"
+    echo -e "   • Fixed playit failing in Termux with 'Failed to bind to socket'"
+    echo ""
     echo -e "  ${GREEN}${BOLD}v2.0.0${NC}"
     echo -e "   • Works again: moved to PaperMC's new download API (old one was shut down)"
     echo -e "   • Supports 1.21.11 and the new 26.x versions (26.1 → 26.4.1 and newer)"
@@ -750,9 +753,17 @@ create_playit_runner() {
     mkdir -p "$SERVER_DIR"
     cat > "$SERVER_DIR/playit-run.sh" << 'PLAYITRUN'
 #!/bin/bash
+# playit 2.x runs a daemon that needs /etc/resolv.conf and a writable
+# /run/playit for its control socket (playitd.sock)
 if [ ! -f /etc/os-release ] && [ -n "$PREFIX" ] && command -v proot &>/dev/null; then
-    # Native Termux: give playit a /etc/resolv.conf
-    exec proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" playit "$@"
+    # Native Termux has neither: fake both with proot binds
+    RUN_DIR="$HOME/.config/playit_gg/run"
+    mkdir -p "$RUN_DIR"
+    exec proot -b "$PREFIX/etc/resolv.conf:/etc/resolv.conf" -b "$RUN_DIR:/run/playit" playit "$@"
+fi
+if [ ! -w /run/playit ]; then
+    { mkdir -p /run/playit 2>/dev/null && [ -w /run/playit ]; } || \
+        { sudo mkdir -p /run/playit && sudo chown "$(id -u):$(id -g)" /run/playit; }
 fi
 exec playit "$@"
 PLAYITRUN
